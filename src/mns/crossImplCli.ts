@@ -1,4 +1,10 @@
 import fs from 'node:fs';
+import {
+  AddressSystemBundle,
+  computeBundleChecksum,
+  computeGazetteerChecksum,
+  restoreAddressBundle,
+} from './addressBundle';
 import { AddressCotExecutor } from './addressCot';
 import {
   AddressCalibrationState,
@@ -12,6 +18,11 @@ import {
   extractAddressTokenFeatures,
 } from './addressTagger';
 import { computePacketChecksum } from './crypto';
+import {
+  PacketSignatureEnvelope,
+  TrustedKeyRegistry,
+  verifyKnowledgePacketSignature,
+} from './ed25519Auth';
 import { ExpertNetwork } from './expert';
 import { KnowledgePacket, ModelSnapshot, Sample, TaskId } from './types';
 
@@ -63,6 +74,17 @@ interface CotParityInput {
   texts: string[];
 }
 
+interface BundleParityInput {
+  bundlePath: string;
+  trustedCoordinatorPubHex: string;
+  texts: string[];
+  signedPacketCheck?: {
+    packet: KnowledgePacket;
+    envelope: PacketSignatureEnvelope;
+    trustedKeys: Record<string, string>;
+  };
+}
+
 interface CrossImplPayload {
   packetCases?: PacketCaseInput[];
   snapshotParity?: SnapshotParityInput;
@@ -70,6 +92,7 @@ interface CrossImplPayload {
   gazetteerParity?: GazetteerParityInput;
   ensembleParity?: EnsembleParityInput;
   cotParity?: CotParityInput;
+  bundleParity?: BundleParityInput;
 }
 
 function main(): void {
@@ -323,6 +346,72 @@ function main(): void {
     });
   }
 
+  let bundleResult: {
+    bundleVersion: string;
+    bundleChecksum: string;
+    gazetteerChecksum: string;
+    signatureVerified: boolean;
+    restoreMs: number;
+    packetSigValid: boolean | null;
+    packetTamperSigValid: boolean | null;
+    predictions: Array<{
+      rawText: string;
+      tags: string[];
+      spans: Array<{ slot: string; start: number; end: number; text: string }>;
+      standardizedFields: Record<string, string>;
+      inferredFields: Record<string, string>;
+      bilingualRoadAlt: string | null;
+    }>;
+  } | null = null;
+
+  if (payload.bundleParity) {
+    const rawBundle = JSON.parse(
+      fs.readFileSync(payload.bundleParity.bundlePath, 'utf-8')
+    ) as AddressSystemBundle;
+    const restored = restoreAddressBundle(rawBundle, {
+      requireSignature: true,
+      trustedCoordinatorPubHex: payload.bundleParity.trustedCoordinatorPubHex,
+    });
+    let packetSigValid: boolean | null = null;
+    let packetTamperSigValid: boolean | null = null;
+    if (payload.bundleParity.signedPacketCheck) {
+      const spc = payload.bundleParity.signedPacketCheck;
+      const reg = new TrustedKeyRegistry(spc.trustedKeys);
+      packetSigValid = verifyKnowledgePacketSignature(spc.packet, spc.envelope, reg).valid;
+      const forgedEnv: PacketSignatureEnvelope = {
+        ...spc.envelope,
+        signatureHex:
+          (spc.envelope.signatureHex[0] === '0' ? '1' : '0') + spc.envelope.signatureHex.slice(1),
+      };
+      packetTamperSigValid = verifyKnowledgePacketSignature(spc.packet, forgedEnv, reg).valid;
+    }
+    bundleResult = {
+      bundleVersion: restored.bundleVersion,
+      bundleChecksum: computeBundleChecksum(rawBundle),
+      gazetteerChecksum: computeGazetteerChecksum(),
+      signatureVerified: restored.signatureVerified,
+      restoreMs: restored.restoreMs,
+      packetSigValid,
+      packetTamperSigValid,
+      predictions: payload.bundleParity.texts.map((text) => {
+        const res = restored.cot.parse(text);
+        return {
+          rawText: res.rawText,
+          tags: res.tags,
+          spans: res.spans.map((sp) => ({
+            slot: sp.slot,
+            start: sp.start,
+            end: sp.end,
+            text: sp.text,
+          })),
+          standardizedFields: res.standardizedFields,
+          inferredFields: res.inferredFields,
+          bilingualRoadAlt: res.bilingualRoadAlt,
+        };
+      }),
+    };
+  }
+
   process.stdout.write(
     JSON.stringify({
       packetResults,
@@ -331,6 +420,7 @@ function main(): void {
       gazetteerResult,
       ensembleResult,
       cotResult,
+      bundleResult,
     })
   );
 }

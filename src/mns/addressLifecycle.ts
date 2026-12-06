@@ -19,6 +19,11 @@ import {
 import { AddressSequenceTagger } from './addressTagger';
 import { computePacketChecksum, freezeKnowledgePacket } from './crypto';
 import {
+  PacketSignatureEnvelope,
+  TrustedKeyRegistry,
+  verifyKnowledgePacketSignature,
+} from './ed25519Auth';
+import {
   KnowledgePacket,
   PacketValidationResult,
   RejectionCode,
@@ -222,6 +227,8 @@ export class AddressTransferGuard {
   public readonly maxSlotDrop: number;
   public readonly minCoreSlotF1: number;
   public readonly minAcceptableTargetF1: number;
+  public readonly trustedKeys: TrustedKeyRegistry | null;
+  public readonly requireSignature: boolean;
   private readonly acceptedIds = new Map<string, Set<string>>();
   private readonly versions = new Map<string, string>();
 
@@ -231,12 +238,16 @@ export class AddressTransferGuard {
     maxSlotDrop?: number;
     minCoreSlotF1?: number;
     minAcceptableTargetF1?: number;
+    trustedKeys?: TrustedKeyRegistry | null;
+    requireSignature?: boolean;
   }) {
     this.minTargetGain = params?.minTargetGain ?? 0.02;
     this.maxOldForgetting = params?.maxOldForgetting ?? 0.05;
     this.maxSlotDrop = params?.maxSlotDrop ?? 0.15;
     this.minCoreSlotF1 = params?.minCoreSlotF1 ?? 0.15;
     this.minAcceptableTargetF1 = params?.minAcceptableTargetF1 ?? 0.7;
+    this.trustedKeys = params?.trustedKeys ?? null;
+    this.requireSignature = params?.requireSignature ?? false;
   }
 
   public getVersion(expertId: string): string {
@@ -245,7 +256,8 @@ export class AddressTransferGuard {
 
   public validateSequencePacket(
     student: AddressSequenceTagger,
-    packet: KnowledgePacket
+    packet: KnowledgePacket,
+    signatureEnvelope?: PacketSignatureEnvelope | null
   ): PacketValidationResult {
     const checks: ValidationCheck[] = [];
     const seen = this.acceptedIds.get(student.expertId) ?? new Set<string>();
@@ -364,6 +376,27 @@ export class AddressTransferGuard {
     }
     checks.push({ name: 'BIOES 合法转移校验', passed: true, detail: `${seqSamples.length} 条全部合法` });
 
+    if (this.requireSignature || signatureEnvelope) {
+      if (!this.trustedKeys) {
+        return {
+          valid: false,
+          checks: [...checks, { name: 'Ed25519 发送者验签', passed: false, detail: '未配置受信公钥表', code: 'INVALID_PROVENANCE' }],
+          rejectionReason: '未配置 TrustedKeyRegistry',
+          rejectionCode: 'INVALID_PROVENANCE',
+        };
+      }
+      const sigRes = verifyKnowledgePacketSignature(packet, signatureEnvelope, this.trustedKeys);
+      if (!sigRes.valid) {
+        return {
+          valid: false,
+          checks: [...checks, { name: 'Ed25519 发送者验签', passed: false, detail: sigRes.reason, code: 'INVALID_PROVENANCE' }],
+          rejectionReason: `[${sigRes.code}] ${sigRes.reason}`,
+          rejectionCode: 'INVALID_PROVENANCE',
+        };
+      }
+      checks.push({ name: 'Ed25519 发送者验签', passed: true, detail: `signer=${packet.sourceExpertId}` });
+    }
+
     return { valid: true, checks, rejectionReason: null, rejectionCode: null };
   }
 
@@ -415,6 +448,7 @@ export class AddressTransferGuard {
     batchSize?: number;
     learningRate?: number;
     seed?: number;
+    signatureEnvelope?: PacketSignatureEnvelope | null;
   }): AddressTransferResult {
     const t0 = performance.now();
     const { student, packet, targetEvalRecords } = params;
@@ -434,7 +468,7 @@ export class AddressTransferGuard {
     const preTargetF1 = preTargetRep ? preTargetRep.macroF1 : 1.0;
     const preOldF1 = preOldRep ? preOldRep.macroF1 : 1.0;
 
-    const val = this.validateSequencePacket(student, packet);
+    const val = this.validateSequencePacket(student, packet, params.signatureEnvelope);
     if (!val.valid) {
       return {
         packetId: packet.packetId,
@@ -708,8 +742,8 @@ export class AddressCotEmaOrchestrator {
       if (sw > 0) {
         for (const k of Object.keys(cal.fixedWeights)) cal.fixedWeights[k] /= sw;
       }
+      this.engine.experts.delete(expertId);
     }
-    this.engine.experts.delete(expertId);
   }
 
   public parseAndUpdate(rawText: string): AddressCotResult {

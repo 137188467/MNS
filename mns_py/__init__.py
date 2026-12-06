@@ -118,7 +118,37 @@ from .address_lifecycle import (
     build_poisoned_sequence_packet,
     emit_cot_sequence_knowledge_packet,
 )
+from .ed25519_auth import (
+    Ed25519KeyPair,
+    PacketSignatureEnvelope,
+    SignatureVerificationResult,
+    TrustedKeyRegistry,
+    ed25519_public_key,
+    ed25519_sign,
+    ed25519_verify,
+    sign_knowledge_packet,
+    verify_knowledge_packet_signature,
+)
+from .address_bundle import (
+    BUNDLE_SCHEMA_VERSION,
+    RestoredAddressRuntime,
+    build_address_bundle_dict,
+    compute_bundle_checksum,
+    compute_gazetteer_checksum,
+    hot_update_expert_in_runtime,
+    load_address_bundle,
+    restore_address_bundle,
+    save_address_bundle,
+)
 from .orchestrator import CentralOrchestrator, DEFAULT_MNS_CONFIG
+
+
+def __getattr__(name: str):
+    if name in ("AddressHttpService", "create_address_http_server", "train_and_export_default_bundle"):
+        from . import address_server
+
+        return getattr(address_server, name)
+    raise AttributeError(f"module 'mns_py' has no attribute {name!r}")
 
 __all__ = [
     "ALL_INFERENCE_STRATEGIES",
@@ -211,4 +241,25 @@ __all__ = [
     "AddressTransferResult",
     "build_poisoned_sequence_packet",
     "emit_cot_sequence_knowledge_packet",
+    "Ed25519KeyPair",
+    "PacketSignatureEnvelope",
+    "SignatureVerificationResult",
+    "TrustedKeyRegistry",
+    "ed25519_public_key",
+    "ed25519_sign",
+    "ed25519_verify",
+    "sign_knowledge_packet",
+    "verify_knowledge_packet_signature",
+    "BUNDLE_SCHEMA_VERSION",
+    "RestoredAddressRuntime",
+    "build_address_bundle_dict",
+    "compute_bundle_checksum",
+    "compute_gazetteer_checksum",
+    "hot_update_expert_in_runtime",
+    "load_address_bundle",
+    "restore_address_bundle",
+    "save_address_bundle",
+    "AddressHttpService",
+    "create_address_http_server",
+    "train_and_export_default_bundle",
 ]

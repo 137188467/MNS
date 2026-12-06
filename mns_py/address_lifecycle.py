@@ -27,6 +27,11 @@ from .address_schema import (
 )
 from .address_tagger import AddressSequenceTagger, emit_sequence_knowledge_packet
 from .crypto import compute_packet_checksum
+from .ed25519_auth import (
+    PacketSignatureEnvelope,
+    TrustedKeyRegistry,
+    verify_knowledge_packet_signature,
+)
 from .types import (
     KnowledgePacket,
     PacketValidationResult,
@@ -262,18 +267,23 @@ class AddressTransferGuard:
         max_slot_drop: float = 0.15,
         min_core_slot_f1: float = 0.15,
         min_acceptable_target_f1: float = 0.70,
+        trusted_keys: Optional[TrustedKeyRegistry] = None,
+        require_signature: bool = False,
     ) -> None:
         self.min_target_gain = min_target_gain
         self.max_old_forgetting = max_old_forgetting
         self.max_slot_drop = max_slot_drop
         self.min_core_slot_f1 = min_core_slot_f1
         self.min_acceptable_target_f1 = min_acceptable_target_f1
+        self.trusted_keys = trusted_keys
+        self.require_signature = require_signature
         self._accepted_ids: Dict[str, Set[str]] = {}
 
     def validate_sequence_packet(
         self,
         student: AddressSequenceTagger,
         packet: KnowledgePacket,
+        signature_envelope: Optional[PacketSignatureEnvelope] = None,
     ) -> PacketValidationResult:
         checks: List[ValidationCheck] = []
         accepted = self._accepted_ids.setdefault(student.expert_id, set())
@@ -380,6 +390,25 @@ class AddressTransferGuard:
                 )
         checks.append(ValidationCheck("BIOES 合法转移校验", True, f"{len(seq_samples)} 条全部合法"))
 
+        # Optional MNS 1.0 Ed25519 sender identity authentication (distinct from SHA-256 integrity)
+        if self.require_signature or signature_envelope is not None:
+            if self.trusted_keys is None:
+                return PacketValidationResult(
+                    valid=False,
+                    checks=checks + [ValidationCheck("Ed25519 发送者验签", False, "未配置受信公钥表", "INVALID_PROVENANCE")],
+                    rejection_reason="未配置 TrustedKeyRegistry",
+                    rejection_code="INVALID_PROVENANCE",
+                )
+            sig_res = verify_knowledge_packet_signature(packet, signature_envelope, self.trusted_keys)
+            if not sig_res.valid:
+                return PacketValidationResult(
+                    valid=False,
+                    checks=checks + [ValidationCheck("Ed25519 发送者验签", False, sig_res.reason, "INVALID_PROVENANCE")],
+                    rejection_reason=f"[{sig_res.code}] {sig_res.reason}",
+                    rejection_code="INVALID_PROVENANCE",
+                )
+            checks.append(ValidationCheck("Ed25519 发送者验签", True, f"signer={packet.source_expert_id}"))
+
         return PacketValidationResult(valid=True, checks=checks, rejection_reason=None, rejection_code=None)
 
     def _eval_report(
@@ -427,6 +456,7 @@ class AddressTransferGuard:
         batch_size: int = 48,
         learning_rate: float = 0.008,
         seed: int = 202605,
+        signature_envelope: Optional[PacketSignatureEnvelope] = None,
     ) -> AddressTransferResult:
         t0 = time.perf_counter()
         ver_before = student.model_version
@@ -438,7 +468,7 @@ class AddressTransferGuard:
         pre_target_f1 = pre_target_rep.macro_f1 if pre_target_rep else 1.0
         pre_old_f1 = pre_old_rep.macro_f1 if pre_old_rep else 1.0
 
-        val = self.validate_sequence_packet(student, packet)
+        val = self.validate_sequence_packet(student, packet, signature_envelope=signature_envelope)
         if not val.valid:
             return AddressTransferResult(
                 packet_id=packet.packet_id,
@@ -706,7 +736,7 @@ class AddressCotEmaOrchestrator:
             s_w = sum(cal.fixed_weights.values())
             if s_w > 0:
                 cal.fixed_weights = {k: v / s_w for k, v in cal.fixed_weights.items()}
-        self.engine.experts.pop(expert_id, None)
+            self.engine.experts.pop(expert_id, None)
 
     def parse_and_update(self, raw_text: str) -> AddressCotResult:
         self.step_counter += 1

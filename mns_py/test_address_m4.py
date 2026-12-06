@@ -81,6 +81,24 @@ class TestAddressM4(unittest.TestCase):
         hk_res = cot.parse("HK 九龍 旺角區 Nathan Rd 688號 Flat 12A")
         self.assertEqual(hk_res.bilingual_road_alt, "彌敦道")
 
+        # Unseen prefecture + county-level city + post-town development zone (must NOT split or overwrite ADMIN3/ROAD)
+        gz_res = cot.parse("广东省茂名市高州市金山街道金山开发区金辉路29号")
+        self.assertFalse(has_illegal_bioes_sequence(gz_res.tags))
+        self.assertEqual(gz_res.standardized_fields.get("ADMIN1"), "广东省")
+        self.assertEqual(gz_res.standardized_fields.get("ADMIN2"), "茂名市")
+        self.assertEqual(gz_res.standardized_fields.get("ADMIN3"), "高州市")
+        self.assertEqual(gz_res.standardized_fields.get("TOWN"), "金山街道")
+        self.assertEqual(gz_res.standardized_fields.get("POI_NOISE"), "金山开发区")
+        self.assertEqual(gz_res.standardized_fields.get("ROAD"), "金辉路")
+        self.assertEqual(gz_res.standardized_fields.get("HOUSE_NO"), "29号")
+
+        # District-level zone BEFORE town (e.g. 工业园区 before 娄葑街道) must remain ADMIN3
+        sz_res = cot.parse("江苏省苏州市工业园区娄葑街道星湖街18号")
+        self.assertEqual(sz_res.standardized_fields.get("ADMIN2"), "苏州市")
+        self.assertEqual(sz_res.standardized_fields.get("ADMIN3"), "工业园区")
+        self.assertEqual(sz_res.standardized_fields.get("TOWN"), "娄葑街道")
+        self.assertEqual(sz_res.standardized_fields.get("ROAD"), "星湖街")
+
     def test_02_step3_faulty_primary_expert_backtracking_and_recovery(self) -> None:
         _, experts, engine = self._build_trained_m3_engine(train_per=50, epochs=18)
 
@@ -168,6 +186,7 @@ class TestAddressM4(unittest.TestCase):
 
         probe_texts = [
             "南山区粤海街到高新南一道9号3冻502室518057（放丰巢快递柜）",
+            "广东省茂名市高州市金山街道金山开发区金辉路29号",
             "香港新界荃灣區青山公路68號嘉湖山莊翠湖居3座11樓E室林先生轉交 +852 9234 5678",
             "澳門氹仔嘉模堂區地堡街45號3樓A座",
             "FL 8 RM 804 221B WACKER DR MELBOURNE VIC 3000 AUSTRALIA Tel: (415) 555-0192",

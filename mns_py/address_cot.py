@@ -41,6 +41,51 @@ _EN_UPPER_KEEP = frozenset({
     "usa", "us", "uk", "au", "hk", "tw", "cn",
 })
 
+_CJK_ZONE_SUFFIXES: Tuple[str, ...] = (
+    "经济技术开发区",
+    "高新技术开发区",
+    "高新产业开发区",
+    "经济开发区",
+    "工業園區",
+    "產業園區",
+    "科技園區",
+    "工业园区",
+    "产业园区",
+    "科技园区",
+    "開發區",
+    "高新區",
+    "經開區",
+    "保稅區",
+    "自貿區",
+    "示範區",
+    "开发区",
+    "高新区",
+    "经开区",
+    "保税区",
+    "自贸区",
+    "示范区",
+    "工業園",
+    "產業園",
+    "科技園",
+    "創業園",
+    "物流園",
+    "工业园",
+    "产业园",
+    "科技园",
+    "创业园",
+    "物流园",
+    "商贸城",
+)
+_CJK_ZONE_BARE_SET = frozenset(_CJK_ZONE_SUFFIXES)
+_CJK_ROAD_SUFFIXES: Tuple[str, ...] = (
+    "大道", "大街", "公路", "胡同", "路", "街", "道", "巷", "弄", "段",
+)
+_CJK_NON_ZONE_PREFIX_ENDINGS: Tuple[str, ...] = (
+    "省", "市", "区", "區", "县", "縣", "镇", "鎮", "乡", "鄉",
+    "道", "路", "街", "巷", "弄", "号", "號", "室", "楼", "樓", "栋", "棟", "座", "村",
+)
+_CJK_COUNTY_SUFFIXES: Tuple[str, ...] = ("市", "县", "縣", "区", "區", "旗")
+
 
 @dataclass(frozen=True)
 class AddressReasoningStep:
@@ -375,8 +420,159 @@ class AddressCotExecutor:
                     idx += 1
                     continue
 
+                # Case 1d: Known county-level ADMIN3 (e.g. 浏阳市/昆山市) tagged as ADMIN2 when omitted prefecture
+                if (
+                    sp.slot == "ADMIN2"
+                    and sp.text in self._known_admin3
+                    and sp.text not in self._known_admin2
+                ):
+                    repaired.append(AddressSpan("ADMIN3", sp.start, sp.end, sp.text))
+                    notes.append(f"县级市槽位修正: ADMIN2->ADMIN3({sp.text})")
+                    idx += 1
+                    continue
+
                 repaired.append(sp)
                 idx += 1
+
+            # Pass 1b: Structural CJK hierarchy & post-town zone/park repair
+            # (a) Split merged prefecture+county city (e.g. 茂名市高州市),
+            #     promote consecutive ADMIN2 -> ADMIN3 (茂名市+高州市),
+            #     or promote first of consecutive ADMIN3 -> ADMIN2 (佛山市+顺德区)
+            hier_repaired: List[AddressSpan] = []
+            prev_admin2_text: Optional[str] = None
+            seen_admin3_h = False
+            seen_town_or_road_h = False
+            h_idx = 0
+            while h_idx < len(repaired):
+                sp = repaired[h_idx]
+                if (
+                    sp.slot == "ADMIN2"
+                    and not seen_admin3_h
+                    and not seen_town_or_road_h
+                    and sp.text.count("市") == 2
+                    and sp.text.endswith("市")
+                ):
+                    cut = sp.text.index("市") + 1
+                    left = sp.text[:cut]
+                    right = sp.text[cut:]
+                    if len(left) >= 2 and len(right) >= 2 and left != right:
+                        hier_repaired.append(AddressSpan("ADMIN2", sp.start, sp.start + cut, left))
+                        hier_repaired.append(AddressSpan("ADMIN3", sp.start + cut, sp.end, right))
+                        notes.append(f"拆分地级市+县级市: {sp.text}->{left}/{right}")
+                        prev_admin2_text = left
+                        seen_admin3_h = True
+                        h_idx += 1
+                        continue
+
+                if (
+                    sp.slot == "ADMIN3"
+                    and h_idx + 1 < len(repaired)
+                    and sp.end == repaired[h_idx + 1].start
+                    and repaired[h_idx + 1].slot == "POSTCODE"
+                    and repaired[h_idx + 1].text in _CJK_COUNTY_SUFFIXES
+                ):
+                    sp_next = repaired[h_idx + 1]
+                    merged_a3 = raw_text[sp.start : sp_next.end]
+                    hier_repaired.append(AddressSpan("ADMIN3", sp.start, sp_next.end, merged_a3))
+                    notes.append(f"区划后缀合并: {sp.text}+{sp_next.text}->ADMIN3({merged_a3})")
+                    seen_admin3_h = True
+                    h_idx += 2
+                    continue
+
+                if (
+                    sp.slot == "ADMIN3"
+                    and prev_admin2_text is None
+                    and not seen_admin3_h
+                    and not seen_town_or_road_h
+                    and h_idx + 1 < len(repaired)
+                    and repaired[h_idx + 1].slot == "ADMIN3"
+                    and sp.text.endswith("市")
+                    and repaired[h_idx + 1].text != sp.text
+                    and repaired[h_idx + 1].text.endswith(_CJK_COUNTY_SUFFIXES)
+                ):
+                    sp_next = repaired[h_idx + 1]
+                    hier_repaired.append(AddressSpan("ADMIN2", sp.start, sp.end, sp.text))
+                    hier_repaired.append(sp_next)
+                    notes.append(f"地级市层级校正: {sp.text}+{sp_next.text}->ADMIN2/ADMIN3")
+                    prev_admin2_text = sp.text
+                    seen_admin3_h = True
+                    h_idx += 2
+                    continue
+
+                if (
+                    sp.slot == "ADMIN2"
+                    and prev_admin2_text is not None
+                    and not seen_admin3_h
+                    and not seen_town_or_road_h
+                    and sp.text != prev_admin2_text
+                    and sp.text.endswith(_CJK_COUNTY_SUFFIXES)
+                ):
+                    hier_repaired.append(AddressSpan("ADMIN3", sp.start, sp.end, sp.text))
+                    notes.append(f"县级市层级校正: {prev_admin2_text}+{sp.text}->ADMIN3")
+                    seen_admin3_h = True
+                    h_idx += 1
+                    continue
+
+                hier_repaired.append(sp)
+                if sp.slot == "ADMIN2" and prev_admin2_text is None:
+                    prev_admin2_text = sp.text
+                elif sp.slot == "ADMIN3":
+                    seen_admin3_h = True
+                elif sp.slot in ("TOWN", "ROAD"):
+                    seen_town_or_road_h = True
+                h_idx += 1
+
+            # (b) Consolidate sub-town development zones / industrial parks (e.g. 金山+开发区 -> POI_NOISE: 金山开发区)
+            zone_repaired: List[AddressSpan] = []
+            seen_admin3_z = False
+            seen_town_z = False
+            z_idx = 0
+            while z_idx < len(hier_repaired):
+                sp = hier_repaired[z_idx]
+                if seen_town_z or seen_admin3_z:
+                    # Merge prefix + zone suffix (e.g. ROAD:金山 + ADMIN3:开发区 -> POI_NOISE:金山开发区)
+                    if z_idx + 1 < len(hier_repaired):
+                        sp_next = hier_repaired[z_idx + 1]
+                        mergeable_left = sp.slot in ("ROAD", "POI_NOISE") or (
+                            seen_town_z and sp.slot in ("TOWN", "ADMIN3")
+                        )
+                        mergeable_right = (sp_next.text in _CJK_ZONE_BARE_SET) or (
+                            sp_next.slot in ("POI_NOISE", "ROAD")
+                            and (sp.text + sp_next.text).endswith(_CJK_ZONE_SUFFIXES)
+                        )
+                        if (
+                            sp.end == sp_next.start
+                            and mergeable_left
+                            and mergeable_right
+                            and not sp.text.endswith(_CJK_NON_ZONE_PREFIX_ENDINGS)
+                            and len(sp.text) <= 6
+                        ):
+                            merged_txt = raw_text[sp.start : sp_next.end]
+                            zone_repaired.append(AddressSpan("POI_NOISE", sp.start, sp_next.end, merged_txt))
+                            notes.append(f"园区合并校正: {sp.text}+{sp_next.text}->POI_NOISE({merged_txt})")
+                            z_idx += 2
+                            continue
+
+                    # Relabel single misclassified post-town / post-admin3 development zone
+                    if (
+                        sp.slot in ("ADMIN3", "ROAD", "TOWN")
+                        and len(sp.text) >= 3
+                        and sp.text.endswith(_CJK_ZONE_SUFFIXES)
+                        and (seen_town_z or (seen_admin3_z and sp.slot in ("ADMIN3", "ROAD")))
+                    ):
+                        zone_repaired.append(AddressSpan("POI_NOISE", sp.start, sp.end, sp.text))
+                        notes.append(f"园区槽位校正: {sp.slot}->POI_NOISE({sp.text})")
+                        z_idx += 1
+                        continue
+
+                zone_repaired.append(sp)
+                if sp.slot == "ADMIN3":
+                    seen_admin3_z = True
+                elif sp.slot == "TOWN":
+                    seen_town_z = True
+                z_idx += 1
+
+            repaired = zone_repaired
         else:
             repaired = list(spans)
 
@@ -724,10 +920,20 @@ class AddressCotExecutor:
         standardized: Dict[str, str] = {}
         for slot in ADDRESS_SLOTS:
             if slot in fields:
-                raw_val = fields[slot][0]
-                # For typo-repaired Chinese spans, normalize from repaired norm_text slice when same length
-                sp0 = next(s for s in cur_spans if s.slot == slot)
-                val_for_norm = norm_text[sp0.start : sp0.end] if len(norm_text) == len(raw_text) else raw_val
+                slot_spans = [s for s in cur_spans if s.slot == slot]
+                chosen = slot_spans[0]
+                if len(slot_spans) > 1 and core_profile.dominant != "en":
+                    if slot == "ROAD":
+                        chosen = next(
+                            (s for s in slot_spans if s.text.endswith(_CJK_ROAD_SUFFIXES)),
+                            slot_spans[0],
+                        )
+                    elif slot == "ADMIN3":
+                        chosen = next(
+                            (s for s in slot_spans if s.text not in _CJK_ZONE_BARE_SET),
+                            slot_spans[0],
+                        )
+                val_for_norm = norm_text[chosen.start : chosen.end] if len(norm_text) == len(raw_text) else chosen.text
                 standardized[slot] = self.gazetteer.normalize_slot_value(slot, val_for_norm)
 
         # Fill missing parent administrative levels inferred by Step 3 hierarchy graph

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AddressParserView } from './components/AddressParserView';
 import { CotReasoningView } from './components/CotReasoningView';
 import { DatasetsView } from './components/DatasetsView';
 import { ProvenanceView } from './components/ProvenanceView';
@@ -30,7 +31,7 @@ import {
   TransferReport,
 } from './mns/types';
 
-type ActiveTab = 'experiment' | 'cot' | 'provenance' | 'datasets' | 'tests';
+type ActiveTab = 'experiment' | 'address' | 'cot' | 'provenance' | 'datasets' | 'tests';
 
 interface SnapshotState {
   experts: ExpertSummary[];
@@ -81,7 +82,7 @@ export default function App() {
   const [testsRunning, setTestsRunning] = useState<boolean>(false);
   const [testProgress, setTestProgress] = useState<{ current: number; total: number }>({
     current: 0,
-    total: 27,
+    total: 28,
   });
   const [cotRunning, setCotRunning] = useState<boolean>(false);
   const [cotHierarchical, setCotHierarchical] = useState<CotAblationReport | null>(null);
@@ -350,6 +351,7 @@ export default function App() {
           {(
             [
               { id: 'experiment', label: '实验控制台' },
+              { id: 'address', label: '地址解析' },
               { id: 'cot', label: '思维链推理' },
               { id: 'provenance', label: '知识溯源' },
               { id: 'datasets', label: '训练数据' },
@@ -895,6 +897,8 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {activeTab === 'address' && <AddressParserView />}
 
         {activeTab === 'cot' && (
           <CotReasoningView

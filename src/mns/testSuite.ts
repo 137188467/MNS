@@ -1,3 +1,4 @@
+import { buildAddressBundle, restoreAddressBundle } from './addressBundle';
 import { AddressCotExecutor } from './addressCot';
 import {
   buildM2AddressDataset,
@@ -12,6 +13,17 @@ import {
   buildPoisonedSequencePacket,
   emitCotSequenceKnowledgePacket,
 } from './addressLifecycle';
+import {
+  TrustedKeyRegistry,
+  ed25519PublicKey,
+  ed25519Sign,
+  ed25519Verify,
+  hexToBytes,
+  bytesToHex,
+  keyPairFromDeterministicLabel,
+  signKnowledgePacket,
+  verifyKnowledgePacketSignature,
+} from './ed25519Auth';
 import {
   bioesToSpans,
   detectScriptProfile,
@@ -1763,6 +1775,126 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
               expected: '简→繁迁移接受且无 Replay 回滚，投毒 100% 零漂移拦截，CoT 蒸馏提升边缘学生，EMA 自动剪除故障边使稳态回溯=0%',
               actual: `transfer=${(resOn.preTargetF1 * 100).toFixed(1)}%->${(resOn.postTargetF1 * 100).toFixed(1)}% (off=${resOff.status}), distill=${(distillRes.preTargetF1 * 100).toFixed(1)}%->${(distillRes.postTargetF1 * 100).toFixed(1)}%, emaSteadyBt=${(emaRep.steadyBacktrackRate * 100).toFixed(1)}%`,
               detail: `poisonBlocked=${poisonOk}, pruned=[${emaRep.prunedEdges.join(',')}], steadyCalls=${emaRep.steadyAvgCalls.toFixed(2)}`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_address_m6_ed25519_signed_bundle_and_fast_restore',
+      name: '地址识别 M6 (MNS 1.0)：RFC 8032 Ed25519 非对称验签、防冒充与版本化持久化秒级恢复',
+      run: () =>
+        measureTest(
+          'test_address_m6_ed25519_signed_bundle_and_fast_restore',
+          '地址识别 M6 (MNS 1.0)：RFC 8032 Ed25519 非对称验签、防冒充与版本化持久化秒级恢复',
+          '地址识别 M6',
+          () => {
+            // 1. Official RFC 8032 Section 7.1 Test Vector 1
+            const rfcSeed = hexToBytes('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60');
+            const rfcPub = ed25519PublicKey(rfcSeed);
+            const rfcSig = ed25519Sign(rfcSeed, new Uint8Array());
+            const rfcOk =
+              bytesToHex(rfcPub) === 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a' &&
+              bytesToHex(rfcSig) ===
+                'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b' &&
+              ed25519Verify(rfcPub, new Uint8Array(), rfcSig) &&
+              !ed25519Verify(rfcPub, new Uint8Array([1]), rfcSig);
+
+            // 2. Packet sender authentication (valid vs unsigned vs spoofed sender vs forged sig)
+            const teacher = new AddressSequenceTagger({
+              expertId: 'expert_zh_hans_auth',
+              scriptSpecialty: 'zh_hans',
+              hiddenDim: 32,
+              seed: 11,
+            });
+            const student = new AddressSequenceTagger({
+              expertId: 'student_zh_hant_auth',
+              scriptSpecialty: 'zh_hant',
+              hiddenDim: 32,
+              seed: 12,
+            });
+            const pkt = emitSequenceKnowledgePacket({
+              teacher,
+              targetExpertId: student.expertId,
+              queryTexts: ['广东省深圳市南山区粤海街道高新南一道9号'],
+              includeSoftProbs: false,
+            });
+            const kpTeacher = keyPairFromDeterministicLabel(teacher.expertId);
+            const kpRogue = keyPairFromDeterministicLabel('rogue_impostor');
+            const registry = new TrustedKeyRegistry();
+            registry.register(teacher.expertId, kpTeacher.publicKeyHex);
+
+            const validEnv = signKnowledgePacket(pkt, kpTeacher);
+            const forgedEnv = {
+              ...validEnv,
+              signatureHex: (validEnv.signatureHex[0] === '0' ? '1' : '0') + validEnv.signatureHex.slice(1),
+            };
+            const spoofEnv = signKnowledgePacket(pkt, kpRogue);
+
+            const authOk =
+              verifyKnowledgePacketSignature(pkt, validEnv, registry).valid &&
+              verifyKnowledgePacketSignature(pkt, null, registry).code === 'UNSIGNED_PACKET' &&
+              verifyKnowledgePacketSignature(pkt, spoofEnv, registry).code === 'UNTRUSTED_SENDER' &&
+              verifyKnowledgePacketSignature(pkt, forgedEnv, registry).code === 'INVALID_SIGNATURE';
+
+            // Guard enforces Ed25519 when requireSignature=true
+            const guard = new AddressTransferGuard({ trustedKeys: registry, requireSignature: true });
+            const guardBlocksUnsigned = !guard.validateSequencePacket(student, pkt, null).valid;
+            const guardAcceptsSigned = guard.validateSequencePacket(student, pkt, validEnv).valid;
+
+            // 3. Versioned Bundle Export + Ed25519 Sign + Fast Sub-Second Restore + Tamper Detection
+            const ds = buildM2AddressDataset({
+              seed: 202604,
+              trainPerScript: 20,
+              calPerScript: 12,
+              holdoutPerScript: 12,
+            });
+            const coordKp = keyPairFromDeterministicLabel('coordinator_mns');
+            const eng = new AddressMultiExpertEngine({ experts: [teacher, student] });
+            eng.calibrate(ds.calibration);
+            const bundle = buildAddressBundle({
+              engine: eng,
+              registry,
+              bundleVersion: 'v1.0.0',
+              coordinatorKeyPair: coordKp,
+            });
+            const restored = restoreAddressBundle(bundle, {
+              requireSignature: true,
+              trustedCoordinatorPubHex: coordKp.publicKeyHex,
+            });
+
+            // Tampering any weight must throw checksum error
+            const tamperedBundle = JSON.parse(JSON.stringify(bundle));
+            tamperedBundle.experts[0].snapshot.weights[0][0][0] += 0.12345;
+            let tamperBlocked = false;
+            try {
+              restoreAddressBundle(tamperedBundle, {
+                requireSignature: true,
+                trustedCoordinatorPubHex: coordKp.publicKeyHex,
+              });
+            } catch {
+              tamperBlocked = true;
+            }
+
+            const probe = '广东省深圳市南山区粤海街道高新南一道9号';
+            const samePred =
+              JSON.stringify(eng.predict(probe, 'top2_gating').tags) ===
+              JSON.stringify(restored.engine.predict(probe, 'top2_gating').tags);
+
+            const passed =
+              rfcOk &&
+              authOk &&
+              guardBlocksUnsigned &&
+              guardAcceptsSigned &&
+              restored.signatureVerified &&
+              restored.restoreMs < 500 &&
+              tamperBlocked &&
+              samePred;
+
+            return {
+              passed,
+              expected: 'RFC 8032 Ed25519 通过，区分完整性与身份认证，Bundle 验签秒级恢复 (<500ms) 且篡改 100% 拦截',
+              actual: `rfc8032=${rfcOk}, auth=${authOk}, sigVerified=${restored.signatureVerified}, restore=${restored.restoreMs.toFixed(1)}ms, tamperBlocked=${tamperBlocked}`,
+              detail: `bundle=${restored.bundleVersion}, sha256=${restored.bundleChecksum.slice(0, 12)}...`,
             };
           }
         ),

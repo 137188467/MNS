@@ -89,6 +89,89 @@ const EN_UPPER_KEEP = new Set([
   'cn',
 ]);
 
+const CJK_ZONE_SUFFIXES: readonly string[] = [
+  '经济技术开发区',
+  '高新技术开发区',
+  '高新产业开发区',
+  '经济开发区',
+  '工業園區',
+  '產業園區',
+  '科技園區',
+  '工业园区',
+  '产业园区',
+  '科技园区',
+  '開發區',
+  '高新區',
+  '經開區',
+  '保稅區',
+  '自貿區',
+  '示範區',
+  '开发区',
+  '高新区',
+  '经开区',
+  '保税区',
+  '自贸区',
+  '示范区',
+  '工業園',
+  '產業園',
+  '科技園',
+  '創業園',
+  '物流園',
+  '工业园',
+  '产业园',
+  '科技园',
+  '创业园',
+  '物流园',
+  '商贸城',
+];
+const CJK_ZONE_BARE_SET = new Set(CJK_ZONE_SUFFIXES);
+const CJK_ROAD_SUFFIXES: readonly string[] = [
+  '大道',
+  '大街',
+  '公路',
+  '胡同',
+  '路',
+  '街',
+  '道',
+  '巷',
+  '弄',
+  '段',
+];
+const CJK_NON_ZONE_PREFIX_ENDINGS: readonly string[] = [
+  '省',
+  '市',
+  '区',
+  '區',
+  '县',
+  '縣',
+  '镇',
+  '鎮',
+  '乡',
+  '鄉',
+  '道',
+  '路',
+  '街',
+  '巷',
+  '弄',
+  '号',
+  '號',
+  '室',
+  '楼',
+  '樓',
+  '栋',
+  '棟',
+  '座',
+  '村',
+];
+const CJK_COUNTY_SUFFIXES: readonly string[] = ['市', '县', '縣', '区', '區', '旗'];
+
+function endsWithAny(text: string, suffixes: readonly string[]): boolean {
+  for (const suf of suffixes) {
+    if (text.endsWith(suf)) return true;
+  }
+  return false;
+}
+
 export interface AddressReasoningStep {
   stepId: string;
   stepName: string;
@@ -428,9 +511,166 @@ export class AddressCotExecutor {
           continue;
         }
 
+        if (
+          sp.slot === 'ADMIN2' &&
+          this.knownAdmin3.has(sp.text) &&
+          !this.knownAdmin2.has(sp.text)
+        ) {
+          repaired.push({ slot: 'ADMIN3', start: sp.start, end: sp.end, text: sp.text });
+          notes.push(`县级市槽位修正: ADMIN2->ADMIN3(${sp.text})`);
+          idx += 1;
+          continue;
+        }
+
         repaired.push(sp);
         idx += 1;
       }
+
+      // Pass 1b: Structural CJK hierarchy & post-town zone/park repair
+      const hierRepaired: AddressSpan[] = [];
+      let prevAdmin2Text: string | null = null;
+      let seenAdmin3H = false;
+      let seenTownOrRoadH = false;
+      let hIdx = 0;
+      while (hIdx < repaired.length) {
+        const sp = repaired[hIdx];
+        const shiCount = sp.text.split('市').length - 1;
+        if (
+          sp.slot === 'ADMIN2' &&
+          !seenAdmin3H &&
+          !seenTownOrRoadH &&
+          shiCount === 2 &&
+          sp.text.endsWith('市')
+        ) {
+          const cut = sp.text.indexOf('市') + 1;
+          const left = sp.text.slice(0, cut);
+          const right = sp.text.slice(cut);
+          if (left.length >= 2 && right.length >= 2 && left !== right) {
+            hierRepaired.push({ slot: 'ADMIN2', start: sp.start, end: sp.start + cut, text: left });
+            hierRepaired.push({ slot: 'ADMIN3', start: sp.start + cut, end: sp.end, text: right });
+            notes.push(`拆分地级市+县级市: ${sp.text}->${left}/${right}`);
+            prevAdmin2Text = left;
+            seenAdmin3H = true;
+            hIdx += 1;
+            continue;
+          }
+        }
+
+        if (
+          sp.slot === 'ADMIN3' &&
+          hIdx + 1 < repaired.length &&
+          sp.end === repaired[hIdx + 1].start &&
+          repaired[hIdx + 1].slot === 'POSTCODE' &&
+          CJK_COUNTY_SUFFIXES.includes(repaired[hIdx + 1].text)
+        ) {
+          const spNext = repaired[hIdx + 1];
+          const mergedA3 = rawText.slice(sp.start, spNext.end);
+          hierRepaired.push({ slot: 'ADMIN3', start: sp.start, end: spNext.end, text: mergedA3 });
+          notes.push(`区划后缀合并: ${sp.text}+${spNext.text}->ADMIN3(${mergedA3})`);
+          seenAdmin3H = true;
+          hIdx += 2;
+          continue;
+        }
+
+        if (
+          sp.slot === 'ADMIN3' &&
+          prevAdmin2Text === null &&
+          !seenAdmin3H &&
+          !seenTownOrRoadH &&
+          hIdx + 1 < repaired.length &&
+          repaired[hIdx + 1].slot === 'ADMIN3' &&
+          sp.text.endsWith('市') &&
+          repaired[hIdx + 1].text !== sp.text &&
+          endsWithAny(repaired[hIdx + 1].text, CJK_COUNTY_SUFFIXES)
+        ) {
+          const spNext = repaired[hIdx + 1];
+          hierRepaired.push({ slot: 'ADMIN2', start: sp.start, end: sp.end, text: sp.text });
+          hierRepaired.push(spNext);
+          notes.push(`地级市层级校正: ${sp.text}+${spNext.text}->ADMIN2/ADMIN3`);
+          prevAdmin2Text = sp.text;
+          seenAdmin3H = true;
+          hIdx += 2;
+          continue;
+        }
+
+        if (
+          sp.slot === 'ADMIN2' &&
+          prevAdmin2Text !== null &&
+          !seenAdmin3H &&
+          !seenTownOrRoadH &&
+          sp.text !== prevAdmin2Text &&
+          endsWithAny(sp.text, CJK_COUNTY_SUFFIXES)
+        ) {
+          hierRepaired.push({ slot: 'ADMIN3', start: sp.start, end: sp.end, text: sp.text });
+          notes.push(`县级市层级校正: ${prevAdmin2Text}+${sp.text}->ADMIN3`);
+          seenAdmin3H = true;
+          hIdx += 1;
+          continue;
+        }
+
+        hierRepaired.push(sp);
+        if (sp.slot === 'ADMIN2' && prevAdmin2Text === null) {
+          prevAdmin2Text = sp.text;
+        } else if (sp.slot === 'ADMIN3') {
+          seenAdmin3H = true;
+        } else if (sp.slot === 'TOWN' || sp.slot === 'ROAD') {
+          seenTownOrRoadH = true;
+        }
+        hIdx += 1;
+      }
+
+      const zoneRepaired: AddressSpan[] = [];
+      let seenAdmin3Z = false;
+      let seenTownZ = false;
+      let zIdx = 0;
+      while (zIdx < hierRepaired.length) {
+        const sp = hierRepaired[zIdx];
+        if (seenTownZ || seenAdmin3Z) {
+          if (zIdx + 1 < hierRepaired.length) {
+            const spNext = hierRepaired[zIdx + 1];
+            const mergeableLeft =
+              sp.slot === 'ROAD' ||
+              sp.slot === 'POI_NOISE' ||
+              (seenTownZ && (sp.slot === 'TOWN' || sp.slot === 'ADMIN3'));
+            const mergeableRight =
+              CJK_ZONE_BARE_SET.has(spNext.text) ||
+              ((spNext.slot === 'POI_NOISE' || spNext.slot === 'ROAD') &&
+                endsWithAny(sp.text + spNext.text, CJK_ZONE_SUFFIXES));
+            if (
+              sp.end === spNext.start &&
+              mergeableLeft &&
+              mergeableRight &&
+              !endsWithAny(sp.text, CJK_NON_ZONE_PREFIX_ENDINGS) &&
+              sp.text.length <= 6
+            ) {
+              const mergedTxt = rawText.slice(sp.start, spNext.end);
+              zoneRepaired.push({ slot: 'POI_NOISE', start: sp.start, end: spNext.end, text: mergedTxt });
+              notes.push(`园区合并校正: ${sp.text}+${spNext.text}->POI_NOISE(${mergedTxt})`);
+              zIdx += 2;
+              continue;
+            }
+          }
+
+          if (
+            (sp.slot === 'ADMIN3' || sp.slot === 'ROAD' || sp.slot === 'TOWN') &&
+            sp.text.length >= 3 &&
+            endsWithAny(sp.text, CJK_ZONE_SUFFIXES) &&
+            (seenTownZ || (seenAdmin3Z && (sp.slot === 'ADMIN3' || sp.slot === 'ROAD')))
+          ) {
+            zoneRepaired.push({ slot: 'POI_NOISE', start: sp.start, end: sp.end, text: sp.text });
+            notes.push(`园区槽位校正: ${sp.slot}->POI_NOISE(${sp.text})`);
+            zIdx += 1;
+            continue;
+          }
+        }
+
+        zoneRepaired.push(sp);
+        if (sp.slot === 'ADMIN3') seenAdmin3Z = true;
+        else if (sp.slot === 'TOWN') seenTownZ = true;
+        zIdx += 1;
+      }
+
+      repaired = zoneRepaired;
     } else {
       repaired = [...spans];
     }
@@ -805,9 +1045,17 @@ export class AddressCotExecutor {
     const standardizedFields: Record<string, string> = {};
     for (const slot of ADDRESS_SLOTS) {
       if (fields[slot]) {
-        const sp0 = curSpans.find((s) => s.slot === slot)!;
+        const slotSpans = curSpans.filter((s) => s.slot === slot);
+        let chosen = slotSpans[0];
+        if (slotSpans.length > 1 && coreProfile.dominant !== 'en') {
+          if (slot === 'ROAD') {
+            chosen = slotSpans.find((s) => endsWithAny(s.text, CJK_ROAD_SUFFIXES)) ?? slotSpans[0];
+          } else if (slot === 'ADMIN3') {
+            chosen = slotSpans.find((s) => !CJK_ZONE_BARE_SET.has(s.text)) ?? slotSpans[0];
+          }
+        }
         const valForNorm =
-          normText.length === rawText.length ? normText.slice(sp0.start, sp0.end) : fields[slot][0];
+          normText.length === rawText.length ? normText.slice(chosen.start, chosen.end) : chosen.text;
         standardizedFields[slot] = this.gazetteer.normalizeSlotValue(slot, valForNorm);
       }
     }
