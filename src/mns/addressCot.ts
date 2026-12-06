@@ -17,12 +17,31 @@ import {
 } from './addressSchema';
 
 const TRAILING_NOISE_PATTERNS: readonly RegExp[] = [
-  /(?:（[^）]{2,40}）|\([^)]{2,40}\)|【[^】]{2,40}】|\[[^\]]{2,40}\])$/,
-  /(?:(?<=[室楼樓座栋棟幢房户戶舖号號\s])[\u4e00-\u9fff]{1,2}(?:先生|女士|小姐|生)(?:收|轉交|转交).*)$/,
-  /(?:(?<=[室楼樓座栋棟幢房户戶舖号號\s])[^\s室楼樓座栋棟幢房户戶舖号號0-9A-Za-z]{2,3}\s+Tel\s*[:：]?.*)$/i,
-  /(?:\s*(?:Attn|Tel|Phone|c\/o)\s*[:：]?.*)$/i,
+  /(?:（[^）]{2,40}）|\((?!\d{3}\))[^)]{2,40}\)|【[^】]{2,40}】|\[[^\]]{2,40}\])$/,
   /(?:\s*(?:备注|備註)\s*[:：].*)$/,
 ];
+
+const MOBILE_PATTERNS: readonly RegExp[] = [
+  /(?<![0-9*])(?:\+?86[\s-]?)?700(?:-(?:\d|\*){8}(?:-|转|轉|#|,)(?:\d|\*){3,6}|[\s-](?:\d|\*){4}[\s-](?:\d|\*){4}[\s-](?:\d|\*){4}|-(?:\d|\*){4}-(?:\d|\*){4}|(?:\d|\*){8}(?:(?:-|转|轉|#|,)(?:\d|\*){3,6})|(?:\d|\*){12})(?![0-9*号號室栋棟楼樓弄米])/g,
+  /(?<![0-9*])95013(?:-(?:\d|\*){4}-(?:\d|\*){4}|(?:\d|\*){8})(?![0-9*号號室栋棟楼樓])/g,
+  /(?<![0-9*])(?:\+?86[\s-]?)?1[3-9](?:\d|\*)(?:[\s-]?(?:\d|\*){4}[\s-]?(?:\d|\*){4})(?:(?:(?:-|转|轉|#|,|\s*分机\s*|\s*分機\s*)(?:\d|\*){3,6})(?![号號室栋棟楼樓弄]))?(?![0-9*号號室栋棟楼樓弄])/g,
+  /(?<![0-9*])(?:\+?886[\s-]?)?0?9(?:\d|\*){2}[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){3}(?![0-9*号號室])/g,
+  /(?<![0-9*])(?:\+852[\s-]?[5689](?:\d|\*){3}[\s-]?(?:\d|\*){4}|\+853[\s-]?6(?:\d|\*){3}[\s-]?(?:\d|\*){4})(?![0-9*])/g,
+  /(?<![0-9*])(?:\+44[\s-]?7(?:\d|\*){3}[\s-]?(?:\d|\*){6}|\+61[\s-]?4(?:\d|\*){2}[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){3})(?![0-9*])/g,
+];
+
+const LANDLINE_PATTERNS: readonly RegExp[] = [
+  /(?<![0-9*])[48]00[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){4}(?![0-9*号號室栋棟楼樓弄])/g,
+  /(?<![0-9*])0\d{1,3}-(?:\d|\*){7,8}(?:(?:(?:-|转|轉|#|ext\.?\s*)(?:\d|\*){2,5})(?![号號室栋棟楼樓]))?(?![0-9*号號室栋棟楼樓])/gi,
+  /(?<![0-9*])(?:\+852[\s-]?[23](?:\d|\*){3}[\s-]?(?:\d|\*){4}|\+853[\s-]?28(?:\d|\*){2}[\s-]?(?:\d|\*){4})(?![0-9*])/g,
+  /(?<![0-9*])(?:\+1[\s-]?)?\(\d{3}\)[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){4}(?:\s*(?:ext\.?|x)\s*\d{1,5})?(?![0-9*])/gi,
+  /(?<![0-9*])\+(?:1[\s-]?\d{3}[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){4}|44[\s-]?20[\s-]?(?:\d|\*){4}[\s-]?(?:\d|\*){4}|61[\s-]?[2378][\s-]?(?:\d|\*){4}[\s-]?(?:\d|\*){4})(?:\s*(?:ext\.?|x)\s*\d{1,5})?(?![0-9*])/gi,
+];
+
+const RECIPIENT_GEO_SUFFIXES: readonly string[] = [
+  '省', '市', '区', '區', '县', '縣', '街道', '镇', '鎮', '路', '街', '道', '号', '號', '室', '楼', '樓', '栋', '棟', '座', '开发区', '工业园', '高新区',
+];
+const LABEL_PREFIX_RE = /^(?:收件人|联系人|聯絡人|姓名|手机|手機|电话|電話|固话|固話|地址|Tel|Phone|Mobile|Attn|c\/o)\s*[:：]?\s*/i;
 
 const EN_UNIT_WORDS = new Set([
   'apt',
@@ -433,6 +452,7 @@ export class AddressCotExecutor {
 
   private repairSpansWithGazetteer(
     rawText: string,
+    normText: string,
     tokens: readonly AddressToken[],
     spans: readonly AddressSpan[],
     profile: ScriptProfile
@@ -631,7 +651,7 @@ export class AddressCotExecutor {
             const mergeableLeft =
               sp.slot === 'ROAD' ||
               sp.slot === 'POI_NOISE' ||
-              (seenTownZ && (sp.slot === 'TOWN' || sp.slot === 'ADMIN3'));
+              (seenTownZ && (sp.slot === 'TOWN' || sp.slot === 'ADMIN3' || sp.slot === 'RECIPIENT'));
             const mergeableRight =
               CJK_ZONE_BARE_SET.has(spNext.text) ||
               ((spNext.slot === 'POI_NOISE' || spNext.slot === 'ROAD') &&
@@ -714,11 +734,18 @@ export class AddressCotExecutor {
       let i = geoStart;
       while (i < nCt) {
         if (coreToks[i].kind === 'punct') {
-          tokSlots[i] = null;
+          if (tokSlots[i] !== 'MOBILE' && tokSlots[i] !== 'LANDLINE' && tokSlots[i] !== 'RECIPIENT') {
+            tokSlots[i] = null;
+          }
           i += 1;
           continue;
         }
-        if (tokSlots[i] === 'COUNTRY') {
+        if (
+          tokSlots[i] === 'COUNTRY' ||
+          tokSlots[i] === 'MOBILE' ||
+          tokSlots[i] === 'LANDLINE' ||
+          tokSlots[i] === 'RECIPIENT'
+        ) {
           i += 1;
           continue;
         }
@@ -829,6 +856,99 @@ export class AddressCotExecutor {
         rebuiltCore.push({ slot: curSlot, start: curStart, end: curEnd, text: rawText.slice(curStart, curEnd) });
       }
       repaired = [...rebuiltCore, ...noiseSpans];
+    }
+
+    // Pass 3: Multilingual Phone & Label/Recipient Boundary Guard
+    const scanText = normText.length === rawText.length ? normText : rawText;
+    const matchedPhones: Array<[AddressSlot, number, number]> = [];
+    const occupied: Array<[number, number]> = [];
+    const isFree = (st: number, ed: number): boolean =>
+      occupied.every(([os, oe]) => ed <= os || st >= oe);
+
+    const groups: Array<[AddressSlot, readonly RegExp[]]> = [
+      ['MOBILE', MOBILE_PATTERNS],
+      ['LANDLINE', LANDLINE_PATTERNS],
+    ];
+    for (const [slotKind, patGroup] of groups) {
+      for (const pat of patGroup) {
+        pat.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = pat.exec(scanText)) !== null) {
+          const st = m.index;
+          const ed = st + m[0].length;
+          if (isFree(st, ed)) {
+            matchedPhones.push([slotKind, st, ed]);
+            occupied.push([st, ed]);
+          }
+        }
+      }
+    }
+
+    const cleanedSpans: AddressSpan[] = [];
+    for (const sp of repaired) {
+      const mLbl = LABEL_PREFIX_RE.exec(sp.text);
+      if (mLbl && mLbl[0].length > 0 && mLbl[0].length < sp.text.length) {
+        const ns = sp.start + mLbl[0].length;
+        cleanedSpans.push({ slot: sp.slot, start: ns, end: sp.end, text: rawText.slice(ns, sp.end) });
+        notes.push(`剥离标签前缀: ${sp.text}->${rawText.slice(ns, sp.end)}`);
+        continue;
+      }
+      if (sp.slot === 'RECIPIENT' && endsWithAny(sp.text, RECIPIENT_GEO_SUFFIXES)) {
+        notes.push(`防地名误判姓名: ${sp.text}`);
+        continue;
+      }
+      cleanedSpans.push(sp);
+    }
+    repaired = cleanedSpans;
+
+    if (matchedPhones.length > 0 && tokens.length > 0) {
+      const tokTags = spansToBioes(tokens, repaired);
+      const tokSlots: Array<AddressSlot | null> = tokTags.map((t) =>
+        t === 'O' ? null : (t.slice(t.indexOf('-') + 1) as AddressSlot)
+      );
+      let phoneChanged = false;
+      for (const [pSlot, pSt, pEd] of matchedPhones) {
+        const idxs: number[] = [];
+        for (let k = 0; k < tokens.length; k++) {
+          if (tokens[k].start >= pSt && tokens[k].end <= pEd) idxs.push(k);
+        }
+        if (idxs.length === 0) continue;
+        if (idxs.some((k) => tokSlots[k] !== pSlot)) {
+          phoneChanged = true;
+          for (const k of idxs) tokSlots[k] = pSlot;
+          notes.push(`号码边界校验: ${pSlot}(${rawText.slice(pSt, pEd)})`);
+        }
+      }
+      if (phoneChanged) {
+        const rebuiltAll: AddressSpan[] = [];
+        let curSl: AddressSlot | null = null;
+        let curSt = -1;
+        let curEd = -1;
+        const phoneStarts = new Set(matchedPhones.map(([, st]) => st));
+        for (let k = 0; k < tokens.length; k++) {
+          const tk = tokens[k];
+          const sl = tokSlots[k];
+          const forceBreak = (sl === 'MOBILE' || sl === 'LANDLINE') && phoneStarts.has(tk.start);
+          if (sl !== curSl || forceBreak) {
+            if (curSl !== null) {
+              rebuiltAll.push({ slot: curSl, start: curSt, end: curEd, text: rawText.slice(curSt, curEd) });
+            }
+            if (sl !== null) {
+              curSl = sl;
+              curSt = tk.start;
+              curEd = tk.end;
+            } else {
+              curSl = null;
+            }
+          } else if (sl !== null) {
+            curEd = tk.end;
+          }
+        }
+        if (curSl !== null) {
+          rebuiltAll.push({ slot: curSl, start: curSt, end: curEd, text: rawText.slice(curSt, curEd) });
+        }
+        repaired = rebuiltAll;
+      }
     }
 
     return [repaired, notes];
@@ -996,7 +1116,13 @@ export class AddressCotExecutor {
 
     let repairNotes: string[] = [];
     if (this.enableStep3Repair) {
-      [curSpans, repairNotes] = this.repairSpansWithGazetteer(rawText, draft.tokens, curSpans, coreProfile);
+      [curSpans, repairNotes] = this.repairSpansWithGazetteer(
+        rawText,
+        normText,
+        draft.tokens,
+        curSpans,
+        coreProfile
+      );
       if (repairNotes.length > 0) {
         curTags = spansToBioes(draft.tokens, curSpans);
         curSpans = bioesToSpans(rawText, draft.tokens, curTags);

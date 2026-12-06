@@ -24,14 +24,82 @@ from .address_schema import (
 )
 from .address_tagger import AddressSequenceTagger
 
-# Trailing / bracketed noise patterns (100% general contact/remark rules)
-# Ordered from most-specific to general; excludes address unit terminators from recipient names.
+# Pure trailing delivery remark patterns (contacts/phones are now first-class neural slots!)
 _TRAILING_NOISE_PATTERNS: Tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:（[^）]{2,40}）|\([^)]{2,40}\)|【[^】]{2,40}】|\[[^\]]{2,40}\])$"),
-    re.compile(r"(?:(?<=[室楼樓座栋棟幢房户戶舖号號\s])[\u4e00-\u9fff]{1,2}(?:先生|女士|小姐|生)(?:收|轉交|转交).*)$"),
-    re.compile(r"(?:(?<=[室楼樓座栋棟幢房户戶舖号號\s])[^\s室楼樓座栋棟幢房户戶舖号號0-9A-Za-z]{2,3}\s+Tel\s*[:：]?.*)$", re.IGNORECASE),
-    re.compile(r"(?:\s*(?:Attn|Tel|Phone|c/o)\s*[:：]?.*)$", re.IGNORECASE),
+    re.compile(r"(?:（[^）]{2,40}）|\((?!\d{3}\))[^)]{2,40}\)|【[^】]{2,40}】|\[[^\]]{2,40}\])$"),
     re.compile(r"(?:\s*(?:备注|備註)\s*[:：].*)$"),
+)
+
+# Pass 3 multilingual phone & privacy-number boundary guards (ordered most-specific first)
+_MOBILE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    # MIIT 700 privacy numbers (15-digit continuous, segmented, or with ext; masked supported)
+    re.compile(
+        r"(?<![0-9\*])(?:\+?86[\s-]?)?700(?:"
+        r"-(?:\d|\*){8}(?:-|转|轉|#|,)(?:\d|\*){3,6}"
+        r"|[\s-](?:\d|\*){4}[\s-](?:\d|\*){4}[\s-](?:\d|\*){4}"
+        r"|-(?:\d|\*){4}-(?:\d|\*){4}"
+        r"|(?:\d|\*){8}(?:(?:-|转|轉|#|,)(?:\d|\*){3,6})"
+        r"|(?:\d|\*){12}"
+        r")(?![0-9\*号號室栋棟楼樓弄米])"
+    ),
+    # 95013 privacy relay numbers (masked supported)
+    re.compile(
+        r"(?<![0-9\*])95013(?:-(?:\d|\*){4}-(?:\d|\*){4}|(?:\d|\*){8})(?![0-9\*号號室栋棟楼樓])"
+    ),
+    # CN 11-digit mobile + optional e-commerce virtual extension (- / 转 / # / , / 分机 + 3..6 digits/*)
+    re.compile(
+        r"(?<![0-9\*])(?:\+?86[\s-]?)?1[3-9](?:\d|\*)(?:[\s-]?(?:\d|\*){4}[\s-]?(?:\d|\*){4})"
+        r"(?:(?:(?:-|转|轉|#|,|\s*分机\s*|\s*分機\s*)(?:\d|\*){3,6})(?![号號室栋棟楼樓弄]))?"
+        r"(?![0-9\*号號室栋棟楼樓弄])"
+    ),
+    # Taiwan mobile (09xx-xxx-xxx / +886-9xx...)
+    re.compile(
+        r"(?<![0-9\*])(?:\+?886[\s-]?)?0?9(?:\d|\*){2}[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){3}(?![0-9\*号號室])"
+    ),
+    # HK & Macau explicit mobile (+852 5/6/8/9..., +853 6...)
+    re.compile(
+        r"(?<![0-9\*])(?:\+852[\s-]?[5689](?:\d|\*){3}[\s-]?(?:\d|\*){4}|\+853[\s-]?6(?:\d|\*){3}[\s-]?(?:\d|\*){4})(?![0-9\*])"
+    ),
+    # UK (+44 7...) & AU (+61 4...) explicit mobile
+    re.compile(
+        r"(?<![0-9\*])(?:\+44[\s-]?7(?:\d|\*){3}[\s-]?(?:\d|\*){6}|\+61[\s-]?4(?:\d|\*){2}[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){3})(?![0-9\*])"
+    ),
+)
+
+_LANDLINE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    # 400 / 800 corporate hotlines (masked supported)
+    re.compile(r"(?<![0-9\*])[48]00[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){4}(?![0-9\*号號室栋棟楼樓弄])"),
+    # CN / TW area-code landline + optional ext (- / 转 / # / ext.)
+    re.compile(
+        r"(?<![0-9\*])0\d{1,3}-(?:\d|\*){7,8}"
+        r"(?:(?:(?:-|转|轉|#|ext\.?\s*)(?:\d|\*){2,5})(?![号號室栋棟楼樓]))?"
+        r"(?![0-9\*号號室栋棟楼樓])",
+        re.IGNORECASE,
+    ),
+    # HK (+852 2/3...) & Macau (+853 28...) landline
+    re.compile(
+        r"(?<![0-9\*])(?:\+852[\s-]?[23](?:\d|\*){3}[\s-]?(?:\d|\*){4}|\+853[\s-]?28(?:\d|\*){2}[\s-]?(?:\d|\*){4})(?![0-9\*])"
+    ),
+    # US / CA parenthesized phone (default -> LANDLINE)
+    re.compile(
+        r"(?<![0-9\*])(?:\+1[\s-]?)?\(\d{3}\)[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){4}"
+        r"(?:\s*(?:ext\.?|x)\s*\d{1,5})?(?![0-9\*])",
+        re.IGNORECASE,
+    ),
+    # International +1 / +44 20 / +61 2/3/7/8 (default -> LANDLINE)
+    re.compile(
+        r"(?<![0-9\*])\+(?:1[\s-]?\d{3}[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){4}|44[\s-]?20[\s-]?(?:\d|\*){4}[\s-]?(?:\d|\*){4}|61[\s-]?[2378][\s-]?(?:\d|\*){4}[\s-]?(?:\d|\*){4})"
+        r"(?:\s*(?:ext\.?|x)\s*\d{1,5})?(?![0-9\*])",
+        re.IGNORECASE,
+    ),
+)
+
+_RECIPIENT_GEO_SUFFIXES: Tuple[str, ...] = (
+    "省", "市", "区", "區", "县", "縣", "街道", "镇", "鎮", "路", "街", "道", "号", "號", "室", "楼", "樓", "栋", "棟", "座", "开发区", "工业园", "高新区",
+)
+_LABEL_PREFIX_RE = re.compile(
+    r"^(?:收件人|联系人|聯絡人|姓名|手机|手機|电话|電話|固话|固話|地址|Tel|Phone|Mobile|Attn|c/o)\s*[:：]?\s*",
+    re.IGNORECASE,
 )
 
 _EN_UNIT_WORDS = frozenset({"apt", "apt.", "suite", "ste", "ste.", "unit", "flat", "fl", "fl.", "rm", "bldg", "block", "tower"})
@@ -350,6 +418,7 @@ class AddressCotExecutor:
     def _repair_spans_with_gazetteer(
         self,
         raw_text: str,
+        norm_text: str,
         tokens: Sequence[AddressToken],
         spans: Sequence[AddressSpan],
         profile: ScriptProfile,
@@ -534,7 +603,7 @@ class AddressCotExecutor:
                     if z_idx + 1 < len(hier_repaired):
                         sp_next = hier_repaired[z_idx + 1]
                         mergeable_left = sp.slot in ("ROAD", "POI_NOISE") or (
-                            seen_town_z and sp.slot in ("TOWN", "ADMIN3")
+                            seen_town_z and sp.slot in ("TOWN", "ADMIN3", "RECIPIENT")
                         )
                         mergeable_right = (sp_next.text in _CJK_ZONE_BARE_SET) or (
                             sp_next.slot in ("POI_NOISE", "ROAD")
@@ -614,14 +683,15 @@ class AddressCotExecutor:
                         road_end_idx = i + 1
 
             geo_start = road_end_idx + 1 if road_end_idx >= 0 else 0
-            # Re-verify multi-token or single-token POSTCODE, ADMIN1, ADMIN2 after ROAD
+            # Skip tokens belonging to contact / phone slots when repairing geo slots
             i = geo_start
             while i < n_ct:
                 if core_toks[i].kind == "punct":
-                    tok_slots[i] = None
+                    if tok_slots[i] not in ("MOBILE", "LANDLINE", "RECIPIENT"):
+                        tok_slots[i] = None
                     i += 1
                     continue
-                if tok_slots[i] == "COUNTRY":
+                if tok_slots[i] in ("COUNTRY", "MOBILE", "LANDLINE", "RECIPIENT"):
                     i += 1
                     continue
 
@@ -719,6 +789,80 @@ class AddressCotExecutor:
                 rebuilt_core.append(AddressSpan(cur_slot, cur_start, cur_end, raw_text[cur_start:cur_end]))
 
             repaired = rebuilt_core + noise_spans
+
+        # Pass 3: Multilingual Phone (mobile, virtual+ext, 700, 95013, 400/800, landline, overseas)
+        #         & Label/Recipient Boundary Guard on norm_text (1:1 character offsets with raw_text)
+        scan_text = norm_text if len(norm_text) == len(raw_text) else raw_text
+        matched_phones: List[Tuple[AddressSlot, int, int]] = []
+        occupied: List[Tuple[int, int]] = []
+
+        def _is_free(st: int, ed: int) -> bool:
+            return all(ed <= os or st >= oe for os, oe in occupied)
+
+        for slot_kind, pat_group in (("MOBILE", _MOBILE_PATTERNS), ("LANDLINE", _LANDLINE_PATTERNS)):
+            for pat in pat_group:
+                for m in pat.finditer(scan_text):
+                    st, ed = m.span()
+                    if _is_free(st, ed):
+                        matched_phones.append((slot_kind, st, ed))  # type: ignore[arg-type]
+                        occupied.append((st, ed))
+
+        # Trim accidental label prefixes (e.g. '收件人:' / '手机:' / 'Tel:' / 'Attn:') & guard geo-suffix RECIPIENT
+        cleaned_spans: List[AddressSpan] = []
+        for sp in repaired:
+            m_lbl = _LABEL_PREFIX_RE.match(sp.text)
+            if m_lbl and m_lbl.end() < len(sp.text):
+                ns = sp.start + m_lbl.end()
+                cleaned_spans.append(AddressSpan(sp.slot, ns, sp.end, raw_text[ns : sp.end]))
+                notes.append(f"剥离标签前缀: {sp.text}->{raw_text[ns:sp.end]}")
+                continue
+            if sp.slot == "RECIPIENT" and sp.text.endswith(_RECIPIENT_GEO_SUFFIXES):
+                # Do not keep geo-suffixed tokens as RECIPIENT
+                notes.append(f"防地名误判姓名: {sp.text}")
+                continue
+            cleaned_spans.append(sp)
+        repaired = cleaned_spans
+
+        if matched_phones and tokens:
+            tok_tags = spans_to_bioes(tokens, repaired)
+            tok_slots: List[Optional[AddressSlot]] = [
+                None if t == "O" else t.split("-", 1)[1]  # type: ignore[misc]
+                for t in tok_tags
+            ]
+            phone_changed = False
+            for p_slot, p_st, p_ed in matched_phones:
+                idxs = [k for k, tk in enumerate(tokens) if tk.start >= p_st and tk.end <= p_ed]
+                if not idxs:
+                    continue
+                if any(tok_slots[k] != p_slot for k in idxs):
+                    phone_changed = True
+                    for k in idxs:
+                        tok_slots[k] = p_slot
+                    notes.append(f"号码边界校验: {p_slot}({raw_text[p_st:p_ed]})")
+
+            if phone_changed:
+                rebuilt_all: List[AddressSpan] = []
+                cur_sl: Optional[AddressSlot] = None
+                cur_st = -1
+                cur_ed = -1
+                # Prevent adjacent distinct phone matches from merging if same slot
+                phone_starts = {st for _, st, _ in matched_phones}
+                for tk, sl in zip(tokens, tok_slots):
+                    force_break = sl in ("MOBILE", "LANDLINE") and tk.start in phone_starts
+                    if sl != cur_sl or force_break:
+                        if cur_sl is not None:
+                            rebuilt_all.append(AddressSpan(cur_sl, cur_st, cur_ed, raw_text[cur_st:cur_ed]))
+                        if sl is not None:
+                            cur_sl = sl
+                            cur_st = tk.start
+                            cur_ed = tk.end
+                        else:
+                            cur_sl = None
+                    elif sl is not None:
+                        cur_ed = tk.end
+                if cur_sl is not None:
+                    rebuilt_all.append(AddressSpan(cur_sl, cur_st, cur_ed, raw_text[cur_st:cur_ed]))
+                repaired = rebuilt_all
 
         return repaired, notes
 
@@ -873,7 +1017,7 @@ class AddressCotExecutor:
         repair_notes: List[str] = []
         if self.enable_step3_repair:
             cur_spans, repair_notes = self._repair_spans_with_gazetteer(
-                raw_text, tokens, cur_spans, core_profile
+                raw_text, norm_text, tokens, cur_spans, core_profile
             )
             if repair_notes:
                 cur_tags = spans_to_bioes(tokens, cur_spans)

@@ -17,7 +17,12 @@ from .address_bundle import (
     save_address_bundle,
 )
 from .address_cot import AddressCotResult
-from .address_dataset import build_m2_address_dataset
+from .address_dataset import (
+    DEFAULT_DATASET_DIR,
+    build_m2_address_dataset,
+    load_address_dataset_dir,
+    save_address_dataset_dir,
+)
 from .address_ensemble import ALL_ADDRESS_STRATEGIES, AddressMultiExpertEngine
 from .address_gazetteer import load_address_gazetteer
 from .address_lifecycle import AddressCotEmaOrchestrator
@@ -26,31 +31,39 @@ from .ed25519_auth import Ed25519KeyPair, TrustedKeyRegistry
 from .types import ModelSnapshot
 
 DEFAULT_BUNDLE_PATH = (
-    Path(__file__).resolve().parent.parent / "public" / "assets" / "mns_address_bundle_v1.json"
+    Path(__file__).resolve().parent.parent / "public" / "assets" / "mns_address_bundle_v2.json"
 )
 
 
 def train_and_export_default_bundle(
     output_path: Path = DEFAULT_BUNDLE_PATH,
     *,
+    dataset_dir: Optional[Path] = DEFAULT_DATASET_DIR,
     seed: int = 202604,
-    train_per_script: int = 120,
-    epochs: int = 30,
-    hidden_dim: int = 48,
+    train_per_script: int = 260,
+    epochs: int = 34,
+    hidden_dim: int = 64,
+    bundle_version: str = "v2.0.0",
 ) -> Tuple[Dict[str, Any], RestoredAddressRuntime, Ed25519KeyPair]:
     """
-    Trains the 4 parameter-isolated address specialists (zh_hans, zh_hant, en, mixed),
-    calibrates on the disjoint M2 calibration split, signs the versioned bundle with
+    Trains the 4 parameter-isolated 13-slot v2 address specialists (zh_hans, zh_hant, en, mixed),
+    loading from the persisted JSONL dataset directory (including `custom_train.jsonl`) when
+    available, calibrates on the disjoint calibration split, signs the versioned v2 bundle with
     an Ed25519 coordinator keypair, persists to disk, and returns the live runtime.
     """
     gaz = load_address_gazetteer()
-    ds = build_m2_address_dataset(
-        seed=seed,
-        train_per_script=train_per_script,
-        cal_per_script=32,
-        holdout_per_script=48,
-        gazetteer=gaz,
-    )
+    if dataset_dir is not None and (dataset_dir / "manifest.json").exists():
+        ds = load_address_dataset_dir(dataset_dir, include_custom=True)
+    else:
+        ds = build_m2_address_dataset(
+            seed=seed,
+            train_per_script=train_per_script,
+            cal_per_script=48,
+            holdout_per_script=64,
+            gazetteer=gaz,
+        )
+        if dataset_dir is not None:
+            save_address_dataset_dir(ds, dataset_dir)
     experts: List[AddressSequenceTagger] = []
     registry = TrustedKeyRegistry()
     for idx, sc in enumerate(("zh_hans", "zh_hant", "en", "mixed")):
@@ -83,7 +96,7 @@ def train_and_export_default_bundle(
         orchestrator=orch,
         gazetteer=gaz,
         registry=registry,
-        bundle_version="v1.0.0",
+        bundle_version=bundle_version,
         coordinator_keypair=coord_kp,
     )
     save_address_bundle(output_path, bundle)
@@ -327,21 +340,23 @@ def create_address_http_server(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="MNS 1.0 Multilingual Address HTTP/JSON Service")
+    parser = argparse.ArgumentParser(description="MNS 2.0 Multilingual 13-Slot Address HTTP/JSON Service")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--bundle", type=str, default=str(DEFAULT_BUNDLE_PATH))
-    parser.add_argument("--export-only", action="store_true", help="Train/export signed bundle and exit")
+    parser.add_argument("--dataset-dir", type=str, default=str(DEFAULT_DATASET_DIR))
+    parser.add_argument("--export-only", action="store_true", help="Train/export signed v2 bundle and exit")
     args = parser.parse_args()
 
     bundle_path = Path(args.bundle)
+    dataset_dir = Path(args.dataset_dir)
     coord_kp = Ed25519KeyPair.from_deterministic_label("coordinator_mns")
 
     if args.export_only or not bundle_path.exists():
-        print(f"[MNS 1.0] Training & exporting signed address bundle -> {bundle_path} ...")
-        bundle, runtime, coord_kp = train_and_export_default_bundle(bundle_path)
+        print(f"[MNS 2.0] Training & exporting signed v2 bundle -> {bundle_path} ...")
+        bundle, runtime, coord_kp = train_and_export_default_bundle(bundle_path, dataset_dir=dataset_dir)
         print(
-            f"[MNS 1.0] Bundle {bundle['bundleVersion']} exported "
+            f"[MNS 2.0] Bundle {bundle['bundleVersion']} exported "
             f"(checksum={bundle['bundleChecksum'][:12]}..., restore={runtime.restore_ms:.1f}ms, sig_verified={runtime.signature_verified})"
         )
         if args.export_only:
@@ -353,13 +368,13 @@ def main() -> None:
             trusted_coordinator_pub_hex=coord_kp.public_key_hex,
         )
         print(
-            f"[MNS 1.0] Loaded signed bundle {runtime.bundle_version} in {runtime.restore_ms:.1f}ms "
+            f"[MNS 2.0] Loaded signed bundle {runtime.bundle_version} in {runtime.restore_ms:.1f}ms "
             f"(checksum={runtime.bundle_checksum[:12]}...)"
         )
 
     service = AddressHttpService(runtime, bundle_path=bundle_path, coordinator_keypair=coord_kp)
     server = create_address_http_server(service, host=args.host, port=args.port)
-    print(f"[MNS 1.0] Address HTTP/JSON Service listening on http://{args.host}:{args.port}")
+    print(f"[MNS 2.0] Address HTTP/JSON Service listening on http://{args.host}:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -42,7 +42,7 @@ class TestAddressM0M1(unittest.TestCase):
     """
 
     def test_01_m0_tokenizer_script_and_bioes_roundtrip(self) -> None:
-        self.assertEqual(len(BIOES_TAGS), 41)
+        self.assertEqual(len(BIOES_TAGS), 53)
 
         self.assertEqual(detect_script_profile("广东省深圳市南山区粤海街道高新南一道9号").dominant, "zh_hans")
         self.assertEqual(detect_script_profile("臺灣臺北市信義區市府路1號3樓").dominant, "zh_hant")

@@ -95,3 +95,59 @@
 | 投毒/异常标注包自动拦截或回滚率 | `100%` | **`100%`（活体漂移 `0.00e+00`）** ✅ |
 | 持续学习旧区域防遗忘保护（LwF Replay + WiSE-FT） | 受控防遗忘 / 越界回滚 | **均值 `3.79 pp`（越界 100% 零漂移回滚；单种子最低 `-5.62 pp` 正反向迁移）** ✅ |
 | Python ↔ TypeScript 共享快照前向预测与 Ed25519 验签一致率 | `100%` | **`100%`（含 RFC 8032 Ed25519 跨端验签）** ✅ |
+
+---
+
+## 四、MNS 2.0 扩展实施计划：阶段 M7（13 槽位端到端契约 + 联系人/虚拟号/700号/95013 + 全字段脱敏 + 持久化数据集）
+
+> **立项确认（2026-12-06）**：项目尚未上线，采用**方案 B（破坏式升级至 13 槽位端到端神经契约 `mns.address_bioes.v2` 并全量重训）**；输出复用既有 `spans` / `fields` / `standardizedFields`，**不新增顶层结构**；训练数据持久化落盘以支持未来细拆楼层/楼栋/门牌号一键重投影重训。
+
+### 1. 统一 13 槽位契约（`mns.address_bioes.v2`，53 BIOES 标签）
+- 原 10 槽位：`COUNTRY`, `ADMIN1`, `ADMIN2`, `ADMIN3`, `TOWN`, `ROAD`, `HOUSE_NO`, `UNIT`, `POSTCODE`, `POI_NOISE`
+- 新增 3 槽位：
+  - **`RECIPIENT`**：收件人姓名 / 称谓（中文 2–4 字、复姓、`张先生/李女士/陈总`、`王明收/转交`、英文名 `Attn: John Smith`，以及脱敏姓名 `张*` / `张*明` / `*小明` / `陈**` / `J*** S****`）
+  - **`MOBILE`**：
+    - 大陆常规手机号：`1[3-9]\d{9}`（含 `+86` / `-` / 空格分隔及脱敏 `138****5678`）
+    - **中国电商平台虚拟小号（11 位 + 分机）**：`13812345678-1234`、`13812345678转1234`、`13812345678#1234`、`13812345678,1234`、`13812345678 分机1234` 及脱敏 `138****5678-1234`（统一归入 `MOBILE`，规范化为 `主号-分机`）
+    - **工信部 700 隐私保护专号**：15 位连写 `700123456789012`、分段/带分机 `700-12345678-4521` / `70012345678转4521` 及脱敏 `700****5678-4521`（严格防误杀 `700号`/`700室`/`700弄`）
+    - **95013 隐私中转号**：`95013xxxxxxxx` / `95013-xxxx-xxxx` / `95013xxxx-xxxx` 及脱敏 `95013****1234`（统一归入 `MOBILE`，防误杀 `95013号`）
+    - 台湾 `09xx-xxx-xxx`、香港 `+852 [5689]xxx xxxx`、澳门 `+853 6xxx xxxx`、明确海外移动号段（如英国 `+44 7xxx`、澳洲 `+61 4xx`）及对应脱敏形态
+  - **`LANDLINE`**：
+    - 大陆区号固话 `0\d{2,3}-?\d{7,8}`（含分机 `转801` / `-801` / `ext.801` 及脱敏 `0755-8666****` / `0755-****1234转801`）
+    - `400` / `800` 企业热线（含脱敏 `400-***-8888`）
+    - 台湾 `0[2-8]-?\d{7,8}`、香港 `[23]xxx xxxx`、澳门 `28xx xxxx`（含分机与脱敏）
+    - **英文海外默认归类**：美国/加拿大等无法单凭号段区分移动与固话的海外号码（如 `(415) 555-0192`、`+1-212-555-0188`、`(415) ***-0192`）默认统一归入 `LANDLINE`
+- **详细地址脱敏同步覆盖**：`TOWN` / `ROAD` / `HOUSE_NO` / `UNIT` 支持 `*` / `＊` 脱敏（如 `***路29号`、`高新南一道**号`、`3栋***室`、`Suite ***, *** Fifth Ave.`）。
+
+### 2. 持久化可演进训练数据集（`data/address_dataset/`）
+- 落盘结构：`train.jsonl`、`calibration.jsonl`、`holdout.jsonl`、`custom_train.jsonl`（人工增量坏例，重训自动合入）、`manifest.json`（版本 `mns.address_dataset.v2`、零泄漏审计与各文件 SHA-256）。
+- 每条记录除保存 13 槽位 `spans` 外，保留细粒度 `subParts`（`building` / `unitNo` / `floor` / `room` / `mobileType` / `mobileExt` / `landlineExt` / `maskedFields`），便于后续拆出 `FLOOR` / `BUILDING` / `ROOM` 或单拆 `VIRTUAL_PHONE` 时一键重投影重训，零重复人工标注。
+
+### 3. M7 子阶段拆分（M7.1 → M7.6，Python & TypeScript 双端同步，已完成）
+- [x] **M7.1｜13 槽位契约、脱敏分词器与 112 维特征**
+  - `mns_py/address_schema.py` & `src/mns/addressSchema.ts` 升级至 `mns.address_bioes.v2`（13 槽位 / 53 BIOES 标签），`tokenize_address` 新增 `kind="mask"`（连续 `*`/`＊` 保留 1:1 偏移）。
+  - `mns_py/address_tagger.py` & `src/mns/addressTagger.ts` 特征升至 112 维，拆分 `KW_RECIPIENT` / `KW_PHONE` / `KW_NOISE`，新增脱敏、姓氏称谓、11 位手机+分机、`700` 专号、`95013`、`400/800`、区号固话特征位。
+- [x] **M7.2｜构建并落盘 v2 数据集（含虚拟号/700号/95013/全字段脱敏/难负样本）**
+  - 扩充 `data/address_gazetteer.json`（零泄漏姓名池 + 电话模板）；升级 `mns_py/address_dataset.py` & `src/mns/addressDataset.ts`，落盘 `data/address_dataset/*.jsonl`（`train=910` / `calibration=168` / `holdout=224` + `custom_train.jsonl`）与 `manifest.json`，纳入 `700号/400号/林和街道/高州市/邮编` 等难负样本。
+- [x] **M7.3｜升级 M4 4 步 CoT 推理链**
+  - Step 1 移除将联系人/电话粗暴剥入 `POI_NOISE` 的旧逻辑，仅剥离纯备注，联系人与号码全量进入神经标注；
+  - Step 3 保留省市区/县级市/街道后园区纠错，新增号码边界护栏（防虚拟号/固话分机被截断，防 `700号/700室/95013号/ZIP+4/邮编` 误判电话，防含姓氏地名误判姓名）；
+  - Step 4 规范化 13 槽位 `standardizedFields`（统一分机连接符为 `-`、去多余空格、原样保留脱敏 `*`）。
+- [x] **M7.4｜基于落盘数据集全量重训并签发 Bundle v2**
+  - 升级 `mns_py/address_bundle.py` & `src/mns/addressBundle.ts`（`mns.address_bundle.v2`），全量重训 4 专家、独立校准并 Ed25519 签发 `public/assets/mns_address_bundle_v2.json`（恢复 `166 ms`）。
+- [x] **M7.5｜更新 HTTP 服务、浏览器实验台与 README**
+  - `mns_py/address_server.py` 支持 `--dataset-dir` 从落盘 JSONL 重训导出；`src/components/AddressParserView.tsx` 补齐 `RECIPIENT`/`MOBILE`/`LANDLINE` 高亮配色与虚拟号/700号/95013/脱敏示例；同步更新 `README.md`。
+- [x] **M7.6｜全量回归与 M7 专项双端一致性验收**
+  - 适配 M0–M6 测试集至 `v2`，新增 `mns_py/test_address_m7_contact_v2.py` 与 TS 第 29 项测试，**Python 51/51 + TypeScript 29/29 + `tsc --noEmit` 0 错误 + `vite build` 442 ms** 全部通过。
+
+---
+
+## 五、迈向商用级精度的训练数据与演进策略（参考）
+
+1. **四类数据来源与配比**：
+   - **权威五级区划 + 路网/POI 词典底座**（国家统计局省市区县镇街村五级库 + 邮编库 + OpenStreetMap / 港澳台官方路街名录 + OpenAddresses 英文库），同时用于 Step 3 校验与神经词典匹配特征（Lexicon Match Features）；
+   - **合规公开标注地址集**（如 CCKS 中文地址要素解析等，使用前核对商用许可）消除纯合成分布偏差；
+   - **高保真可控合成与难负样本**（缺省省市、简称、县级市、园区、虚拟号/700/95013、全字段脱敏、含姓氏地名、类电话门牌/邮编）；
+   - **线上难例回流闭环（Active Learning）**：自动收集低置信度/触发 Step 3 回溯/人工改单样本 → 脱敏 → 预标复核 → 追加至 `data/address_dataset/custom_train.jsonl` → 通过 MNS Copy-on-Write + Replay 门禁增量微调与热更新。
+2. **数据量级经验门槛**：可用级（每语种 `5k–10k`）→ 商用稳定级（每语种 `30k–80k` + 5k 零泄漏黄金集 + 全量五级区划词典特征）→ 头部物流级（`100k+` 脱敏真实面单 + 周级难例回流）。
+3. **模型容量平滑升级**：万级以上数据时，可在 MNS 多专家框架内将单专家骨干升级为「词典 Trie 匹配特征 + BiGRU/Dilated-CNN + CRF」或「TinyBERT/MacBERT-mini + CRF 教师 → M5 CoT 轨迹蒸馏至轻量 CPU 学生」，兼得商用精度与毫秒级 CPU 推理。

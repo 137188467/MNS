@@ -1,0 +1,222 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 786" width="1180" height="786" role="img" aria-label="MNS 2.0 多神经网络协作系统工作原理图">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  </style>
+  <defs>
+    <marker id="arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b" />
+    </marker>
+    <marker id="arr-c1" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2563eb" />
+    </marker>
+    <marker id="arr-c2" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#7c3aed" />
+    </marker>
+    <marker id="arr-c3" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0891b2" />
+    </marker>
+    <marker id="arr-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d97706" />
+    </marker>
+    <marker id="arr-err" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#dc2626" />
+    </marker>
+    <marker id="arr-ok" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#16a34a" />
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect x="0" y="0" width="1180" height="786" rx="16" fill="#ffffff" />
+
+  <!-- Band 1 Container -->
+  <rect x="20" y="92" width="1100" height="374" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" />
+  <rect x="34" y="82" width="540" height="22" rx="6" fill="#ffffff" stroke="#2563eb" stroke-width="1" />
+  <text x="46" y="97" font-size="12" font-weight="600" fill="#0f172a">主链路 A · 在线 4 步结构化思维链（CoT）与稀疏多专家协同标注（MNS 2.0）</text>
+
+  <!-- Band 2 Container -->
+  <rect x="20" y="496" width="1100" height="272" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" />
+  <rect x="34" y="486" width="564" height="22" rx="6" fill="#ffffff" stroke="#db2777" stroke-width="1" />
+  <text x="46" y="501" font-size="12" font-weight="600" fill="#0f172a">主链路 B · 持久化 JSONL 演进、受控知识迁移 / CoT 蒸馏、CoW 门禁与原子热更新</text>
+
+  <!-- Edges -->
+  <g>
+    <path d="M 140 72 L 140 124" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-c1)" />
+    <text x="150" y="108" font-size="12" fill="#475569">rawText</text>
+    <path d="M 454 72 L 454 118" fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-muted)" />
+    <path d="M 776 44 L 748 44" fill="none" stroke="#16a34a" stroke-width="1.8" marker-end="url(#arr-ok)" />
+    <text x="762" y="34" text-anchor="middle" font-size="12" fill="#475569">验签</text>
+
+    <path d="M 244 176 L 274 176" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-c1)" />
+    <path d="M 454 206 L 454 222" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-c2)" />
+    <path d="M 454 342 L 454 358" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-c2)" />
+
+    <path d="M 632 204 L 664 204" fill="none" stroke="#7c3aed" stroke-width="2" marker-end="url(#arr-c2)" />
+    <text x="648" y="196" text-anchor="middle" font-size="12" fill="#475569">初稿</text>
+    <path d="M 664 258 L 632 258" fill="none" stroke="#d97706" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr-warn)" />
+    <text x="648" y="276" text-anchor="middle" font-size="12" font-weight="600" fill="#d97706">回溯</text>
+
+    <path d="M 772 312 L 772 336" fill="none" stroke="#0891b2" stroke-width="1.8" marker-start="url(#arr-c3)" marker-end="url(#arr-c3)" />
+    <path d="M 880 204 L 912 204" fill="none" stroke="#0891b2" stroke-width="2" marker-end="url(#arr-c3)" />
+    <path d="M 880 286 L 896 286 L 896 378 L 912 378" fill="none" stroke="#d97706" stroke-width="1.8" marker-end="url(#arr-warn)" />
+    <path d="M 1006 424 L 1006 448 L 454 448 L 454 426" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arr-warn)" />
+    <text x="730" y="443" text-anchor="middle" font-size="12" fill="#d97706">回溯/冲突实时反馈 → EMA 边权降权并剪枝故障专家边</text>
+
+    <path d="M 1100 264 L 1111 264 L 1111 480 L 140 480 L 140 526" fill="none" stroke="#db2777" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arr-c1)" />
+    <rect x="610" y="468" width="356" height="20" rx="5" fill="#ffffff" />
+    <text x="788" y="482" text-anchor="middle" font-size="12" fill="#475569">CoT 教师轨迹 / 跨语伪标签 / 线上难例 → custom_train.jsonl</text>
+
+    <path d="M 240 604 L 266 604" fill="none" stroke="#db2777" stroke-width="2" marker-end="url(#arr-c1)" />
+    <path d="M 468 604 L 494 604" fill="none" stroke="#7c3aed" stroke-width="2" marker-end="url(#arr-c2)" />
+    <path d="M 702 604 L 728 604" fill="none" stroke="#7c3aed" stroke-width="2" marker-end="url(#arr-c2)" />
+    <path d="M 910 604 L 936 604" fill="none" stroke="#16a34a" stroke-width="2" marker-end="url(#arr-ok)" />
+    <path d="M 368 684 L 368 708" fill="none" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-err)" />
+    <path d="M 820 684 L 820 708" fill="none" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-err)" />
+
+    <path d="M 1098 604 L 1150 604 L 1150 44 L 1122 44" fill="none" stroke="#16a34a" stroke-width="2.2" marker-end="url(#arr-ok)" />
+    <text x="1164" y="330" text-anchor="middle" font-size="12" font-weight="600" fill="#16a34a" transform="rotate(90 1164 330)">原子热更新 · Ed25519 重签 Bundle v2 落盘</text>
+  </g>
+
+  <!-- Band 0 Nodes -->
+  <rect x="20" y="16" width="340" height="56" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="1.6" />
+  <rect x="20" y="16" width="6" height="56" rx="3" fill="#2563eb" />
+  <text x="38" y="38" font-size="13" font-weight="600" fill="#0f172a">双端服务与交互入口</text>
+  <text x="38" y="58" font-size="12" fill="#475569">Python HTTP :8765 · React 浏览器实验台</text>
+
+  <rect x="394" y="16" width="352" height="56" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.6" />
+  <rect x="394" y="16" width="6" height="56" rx="3" fill="#7c3aed" />
+  <text x="412" y="38" font-size="13" font-weight="600" fill="#0f172a">MNS 2.0 契约 &amp; Py ↔ TS 双端同构</text>
+  <text x="412" y="58" font-size="12" fill="#475569">112维×53类 · 前向误差 &lt; 1e-12 · 100% 一致</text>
+
+  <rect x="776" y="16" width="344" height="56" rx="10" fill="#ffffff" stroke="#16a34a" stroke-width="1.6" />
+  <rect x="776" y="16" width="6" height="56" rx="3" fill="#16a34a" />
+  <text x="794" y="38" font-size="13" font-weight="600" fill="#0f172a">Ed25519 签名模型包 (Bundle v2)</text>
+  <text x="794" y="58" font-size="12" fill="#475569">4 专家 + 校准态 + 字典 + EMA · 恢复 ~166ms</text>
+
+  <!-- Band 1 Nodes -->
+  <rect x="40" y="126" width="204" height="168" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="1.6" />
+  <rect x="40" y="126" width="204" height="32" rx="10" fill="#2563eb" fill-opacity="0.12" />
+  <text x="52" y="147" font-size="13" font-weight="600" fill="#0f172a">Step 1 · 规范化与去噪</text>
+  <text x="52" y="176" font-size="12" fill="#475569">• 全半角 &amp; 错字 1:1 修复</text>
+  <text x="52" y="196" font-size="12" fill="#475569">• 英文全大小写恢复</text>
+  <text x="52" y="216" font-size="12" fill="#475569">• 仅剥离纯备注（如丰巢）</text>
+  <text x="52" y="236" font-size="12" fill="#2563eb">• 保留姓名/号码/* 脱敏</text>
+  <text x="52" y="256" font-size="12" fill="#475569">• 剖析 ScriptProfile</text>
+  <text x="52" y="280" font-size="12" font-weight="600" fill="#0f172a">出: coreText + 语种分布</text>
+
+  <rect x="40" y="314" width="204" height="110" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="1.4" stroke-dasharray="4 3" />
+  <text x="52" y="336" font-size="13" font-weight="600" fill="#0f172a">多专家的核心作用</text>
+  <text x="52" y="356" font-size="12" fill="#475569">1. 语序/后缀隔离防互扰</text>
+  <text x="52" y="376" font-size="12" fill="#475569">2. 单语只跑1个省算力</text>
+  <text x="52" y="396" font-size="12" fill="#475569">3. 混写逐字融合 + 独立热更</text>
+  <text x="52" y="414" font-size="12" fill="#7c3aed">输入 N×112 → 输出 N×53</text>
+
+  <rect x="276" y="120" width="356" height="304" rx="12" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8" />
+  <rect x="276" y="120" width="356" height="30" rx="12" fill="#7c3aed" fill-opacity="0.12" />
+  <text x="290" y="140" font-size="13" font-weight="600" fill="#0f172a">Step 2 · 稀疏多专家神经标注（核心角色）</text>
+
+  <rect x="292" y="158" width="324" height="48" rx="8" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.3" />
+  <text x="454" y="177" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">分词 (含 mask) → 每 Token 112 维特征 + 稀疏路由</text>
+  <text x="454" y="196" text-anchor="middle" font-size="12" fill="#475569">纯单语激活 Top-1 (1个) · 混写激活 Top-2 (2个融合)</text>
+
+  <rect x="292" y="224" width="154" height="52" rx="8" fill="#f8fafc" stroke="#2563eb" stroke-width="1.4" />
+  <text x="369" y="245" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">expert_zh_hans</text>
+  <text x="369" y="264" text-anchor="middle" font-size="12" fill="#475569">简体: 112维→53类概率</text>
+
+  <rect x="462" y="224" width="154" height="52" rx="8" fill="#f8fafc" stroke="#059669" stroke-width="1.4" />
+  <text x="539" y="245" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">expert_zh_hant</text>
+  <text x="539" y="264" text-anchor="middle" font-size="12" fill="#475569">港澳台: 112维→53类概率</text>
+
+  <rect x="292" y="288" width="154" height="52" rx="8" fill="#f8fafc" stroke="#0891b2" stroke-width="1.4" />
+  <text x="369" y="309" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">expert_en</text>
+  <text x="369" y="328" text-anchor="middle" font-size="12" fill="#475569">英文: 112维→53类概率</text>
+
+  <rect x="462" y="288" width="154" height="52" rx="8" fill="#f8fafc" stroke="#db2777" stroke-width="1.4" />
+  <text x="539" y="309" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">expert_mixed</text>
+  <text x="539" y="328" text-anchor="middle" font-size="12" fill="#475569">混写: 112维→53类概率</text>
+
+  <rect x="292" y="360" width="324" height="52" rx="8" fill="#7c3aed" fill-opacity="0.1" stroke="#7c3aed" stroke-width="1.4" />
+  <text x="454" y="381" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">逐 Token 概率加权融合 (N×53) + 约束 Viterbi</text>
+  <text x="454" y="400" text-anchor="middle" font-size="12" fill="#475569">出: 100% 合法 BIOES 序列 &amp; 13 槽位初稿 Spans</text>
+
+  <rect x="666" y="126" width="214" height="186" rx="10" fill="#ffffff" stroke="#0891b2" stroke-width="1.6" />
+  <rect x="666" y="126" width="214" height="32" rx="10" fill="#0891b2" fill-opacity="0.12" />
+  <text x="678" y="147" font-size="13" font-weight="600" fill="#0f172a">Step 3 · 校验、护栏与回溯</text>
+  <text x="678" y="176" font-size="12" fill="#475569">• 省市区层级 &amp; 8国邮编核验</text>
+  <text x="678" y="196" font-size="12" fill="#475569">• 县级市 / 园区残差纠错</text>
+  <text x="678" y="216" font-size="12" fill="#2563eb">• 号码分机 &amp; 700/95013 护栏</text>
+  <text x="678" y="236" font-size="12" fill="#475569">• 防 700号/姓氏地名误杀</text>
+  <text x="678" y="256" font-size="12" fill="#475569">• 缺省省市自动推断补全</text>
+  <text x="678" y="278" font-size="12" fill="#d97706">• 冲突/低置信 → 步级回溯</text>
+  <text x="678" y="300" font-size="12" font-weight="600" fill="#0f172a">出: 纠错后 13 槽位 + 校验报告</text>
+
+  <rect x="666" y="338" width="214" height="86" rx="10" fill="#ffffff" stroke="#0891b2" stroke-width="1.4" />
+  <text x="678" y="360" font-size="13" font-weight="600" fill="#0f172a">共享区划与联系人字典</text>
+  <text x="678" y="380" font-size="12" fill="#475569">address_gazetteer.json</text>
+  <text x="678" y="400" font-size="12" fill="#475569">区划/邮编/双语路名/姓名池</text>
+
+  <rect x="914" y="126" width="186" height="186" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.6" />
+  <rect x="914" y="126" width="186" height="32" rx="10" fill="#059669" fill-opacity="0.12" />
+  <text x="926" y="147" font-size="13" font-weight="600" fill="#0f172a">Step 4 · 标准化输出</text>
+  <text x="926" y="176" font-size="12" fill="#475569">• 13 槽位无损高亮 Spans</text>
+  <text x="926" y="196" font-size="12" fill="#475569">• 缩写归一 &amp; 省市补全</text>
+  <text x="926" y="216" font-size="12" fill="#2563eb">• 分机统一 "-" &amp; 保留 "*"</text>
+  <text x="926" y="236" font-size="12" fill="#475569">• 香港中英双语路名映射</text>
+  <text x="926" y="256" font-size="12" fill="#475569">• 4 步可审计推理轨迹</text>
+  <text x="926" y="286" font-size="12" font-weight="600" fill="#16a34a">出: 标准化 JSON</text>
+
+  <rect x="914" y="338" width="186" height="86" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="1.5" />
+  <text x="926" y="360" font-size="13" font-weight="600" fill="#0f172a">EMA 动态拓扑剪枝</text>
+  <text x="926" y="380" font-size="12" fill="#475569">退化主专家自动降权剪边</text>
+  <text x="926" y="400" font-size="12" fill="#d97706">稳态回溯率 → 0.0%</text>
+
+  <!-- Band 2 Nodes -->
+  <rect x="40" y="528" width="200" height="156" rx="10" fill="#ffffff" stroke="#db2777" stroke-width="1.6" />
+  <rect x="40" y="528" width="200" height="30" rx="10" fill="#db2777" fill-opacity="0.12" />
+  <text x="52" y="548" font-size="13" font-weight="600" fill="#0f172a">1. 持久化数据 &amp; 知识包</text>
+  <text x="52" y="576" font-size="12" fill="#2563eb">• address_dataset/*.jsonl</text>
+  <text x="52" y="596" font-size="12" fill="#475569">• subParts 支持一键重投影</text>
+  <text x="52" y="616" font-size="12" fill="#475569">• Frozen KnowledgePacket</text>
+  <text x="52" y="636" font-size="12" fill="#475569">• SHA-256 + Ed25519 签名</text>
+  <text x="52" y="660" font-size="12" fill="#0f172a">含多跳 Provenance 溯源</text>
+
+  <rect x="268" y="528" width="200" height="156" rx="10" fill="#ffffff" stroke="#dc2626" stroke-width="1.6" />
+  <rect x="268" y="528" width="200" height="30" rx="10" fill="#dc2626" fill-opacity="0.12" />
+  <text x="280" y="548" font-size="13" font-weight="600" fill="#0f172a">2. 双向安全验签拦截</text>
+  <text x="280" y="576" font-size="12" fill="#475569">• TrustedKeyRegistry 验签</text>
+  <text x="280" y="596" font-size="12" fill="#475569">• SHA-256 防篡改校验</text>
+  <text x="280" y="616" font-size="12" fill="#475569">• 53类 BIOES 合法性校验</text>
+  <text x="280" y="636" font-size="12" fill="#475569">• 幂等去重 &amp; 防环路</text>
+  <text x="280" y="660" font-size="12" fill="#dc2626">拦截未授权/冒充/篡改包</text>
+  <rect x="268" y="710" width="200" height="36" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2" />
+  <text x="368" y="732" text-anchor="middle" font-size="12" font-weight="600" fill="#dc2626">验签/格式失败 → 立即拒收</text>
+
+  <rect x="496" y="528" width="206" height="156" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="1.6" />
+  <rect x="496" y="528" width="206" height="30" rx="10" fill="#7c3aed" fill-opacity="0.12" />
+  <text x="508" y="548" font-size="13" font-weight="600" fill="#0f172a">3. CoW 副本隔离训练</text>
+  <text x="508" y="576" font-size="12" fill="#475569">• clone() 沙箱零污染</text>
+  <text x="508" y="596" font-size="12" fill="#475569">• LwF 功能 Replay 防遗忘</text>
+  <text x="508" y="616" font-size="12" fill="#475569">• WiSE-FT 权重巩固融合</text>
+  <text x="508" y="636" font-size="12" fill="#475569">• CoT 教师→轻量学生蒸馏</text>
+  <text x="508" y="660" font-size="12" fill="#0f172a">单专家增量微调无需全训</text>
+
+  <rect x="730" y="528" width="180" height="156" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="1.6" />
+  <rect x="730" y="528" width="180" height="30" rx="10" fill="#d97706" fill-opacity="0.12" />
+  <text x="742" y="548" font-size="13" font-weight="600" fill="#0f172a">4. 独立留出集门禁</text>
+  <text x="742" y="576" font-size="12" fill="#475569">• 城市/道路/姓名零泄漏</text>
+  <text x="742" y="596" font-size="12" fill="#475569">• 新目标 F1 增益校验</text>
+  <text x="742" y="616" font-size="12" fill="#475569">• 旧能力遗忘上限门控</text>
+  <text x="742" y="636" font-size="12" fill="#475569">• 逐槽位截断退化拦截</text>
+  <text x="742" y="660" font-size="12" fill="#d97706">新旧双达标方可切换</text>
+  <rect x="580" y="710" width="330" height="36" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.2" />
+  <text x="745" y="732" text-anchor="middle" font-size="12" font-weight="600" fill="#d97706">未达标/疑似投毒 → 丢弃副本回滚 (漂移 0.00e+00)</text>
+
+  <rect x="938" y="528" width="160" height="156" rx="10" fill="#ffffff" stroke="#16a34a" stroke-width="1.6" />
+  <rect x="938" y="528" width="160" height="30" rx="10" fill="#16a34a" fill-opacity="0.12" />
+  <text x="950" y="548" font-size="13" font-weight="600" fill="#0f172a">5. 原子提交热更新</text>
+  <text x="950" y="576" font-size="12" fill="#475569">• 原子替换活体专家</text>
+  <text x="950" y="596" font-size="12" fill="#475569">• 递增模型版本号</text>
+  <text x="950" y="616" font-size="12" fill="#475569">• 重签 Ed25519 v2</text>
+  <text x="950" y="636" font-size="12" fill="#475569">• POST /hot_update</text>
+  <text x="950" y="660" font-size="12" fill="#16a34a">无停机秒级生效</text>
+</svg>

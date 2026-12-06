@@ -118,7 +118,7 @@ class TestAddressM6(unittest.TestCase):
         )
         self.assertTrue(rt.signature_verified)
         self.assertLess(rt.restore_ms, 500.0)
-        self.assertEqual(rt.bundle_version, "v1.0.0")
+        self.assertEqual(rt.bundle_version, "v2.0.0")
         self.assertEqual(len(rt.engine.experts), 4)
 
         # Tampering 1 single weight must fail SHA-256 integrity check
@@ -134,20 +134,20 @@ class TestAddressM6(unittest.TestCase):
         with self.assertRaises(ValueError):
             restore_address_bundle(bad_sig, require_signature=True, trusted_coordinator_pub_hex=coord_kp.public_key_hex)
 
-        # Incremental hot-update bumps version v1.0.0 -> v1.1.0 & persists cleanly
+        # Incremental hot-update bumps version v2.0.0 -> v2.1.0 & persists cleanly
         old_snap = rt.engine.experts["expert_zh_hans"].export_snapshot()
-        updated_snap = dataclasses.replace(old_snap, model_version="v1.1.0")
+        updated_snap = dataclasses.replace(old_snap, model_version="v2.1.0")
         new_bundle = hot_update_expert_in_runtime(
             rt,
             expert_id="expert_zh_hans",
             new_snapshot=updated_snap,
             coordinator_keypair=coord_kp,
         )
-        self.assertEqual(new_bundle["bundleVersion"], "v1.1.0")
+        self.assertEqual(new_bundle["bundleVersion"], "v2.1.0")
         with tempfile.TemporaryDirectory() as td:
-            p = save_address_bundle(Path(td) / "bundle_v1_1.json", new_bundle)
+            p = save_address_bundle(Path(td) / "bundle_v2_1.json", new_bundle)
             rt2 = load_address_bundle(p, require_signature=True, trusted_coordinator_pub_hex=coord_kp.public_key_hex)
-            self.assertEqual(rt2.bundle_version, "v1.1.0")
+            self.assertEqual(rt2.bundle_version, "v2.1.0")
             self.assertTrue(rt2.signature_verified)
 
     def test_03_http_json_batch_service_end_to_end(self) -> None:
@@ -211,7 +211,7 @@ class TestAddressM6(unittest.TestCase):
                 "snapshot": {
                     "weights": snap.weights,
                     "biases": snap.biases,
-                    "modelVersion": "v1.1.0",
+                    "modelVersion": "v2.1.0",
                     "knownTasks": list(snap.known_tasks),
                     "createdAt": snap.created_at,
                 },
@@ -219,7 +219,7 @@ class TestAddressM6(unittest.TestCase):
         )
         self.assertEqual(st, 200)
         self.assertEqual(upd["status"], "UPDATED")
-        self.assertEqual(upd["bundleVersion"], "v1.1.0")
+        self.assertEqual(upd["bundleVersion"], "v2.1.0")
 
         # Also verify ThreadingHTTPServer factory binds cleanly when TCP loopback is permitted
         try:

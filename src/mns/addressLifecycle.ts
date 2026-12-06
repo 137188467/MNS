@@ -85,7 +85,7 @@ export function buildPoisonedSequencePacket(params: {
   packetId?: string;
   tamperChecksum?: boolean;
 }): KnowledgePacket {
-  const contractId = params.contractId ?? 'mns.address_bioes.v1';
+  const contractId = params.contractId ?? 'mns.address_bioes.v2';
   const createdAt = new Date().toISOString();
   const packetId = params.packetId ?? `pkt_poison_${params.sourceExpertId}_to_${params.targetExpertId}`;
   const sequenceSamples: SequenceKnowledgeSample[] = params.poisonedRecords.map((rec) => ({

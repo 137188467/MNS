@@ -24,7 +24,7 @@ from .ed25519_auth import (
 )
 from .types import ModelSnapshot
 
-BUNDLE_SCHEMA_VERSION = "mns.address_bundle.v1"
+BUNDLE_SCHEMA_VERSION = "mns.address_bundle.v2"
 
 
 def _fmt8(v: float) -> str:

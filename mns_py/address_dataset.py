@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import random
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .address_gazetteer import AddressGazetteer, load_address_gazetteer
 from .address_schema import (
@@ -18,6 +23,8 @@ from .address_schema import (
 from .address_tagger import is_legal_bioes_end, is_legal_bioes_start, is_legal_bioes_transition
 
 SplitName = str  # "train" | "calibration" | "holdout"
+DATASET_SCHEMA_VERSION = "mns.address_dataset.v2"
+DEFAULT_DATASET_DIR = Path(__file__).resolve().parent.parent / "data" / "address_dataset"
 
 
 @dataclass(frozen=True)
@@ -29,6 +36,8 @@ class AddressDatasetRecord:
     road_key: str
     has_noise: bool
     has_typo: bool
+    sub_parts: Tuple[Tuple[str, str], ...] = ()
+    masked_fields: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -111,6 +120,65 @@ def _inject_typo(text: str, typo_pairs: Sequence[Sequence[str]], rng: random.Ran
     return text.replace(src, dst, 1), True
 
 
+def _extract_unit_sub_parts(unit: str) -> Dict[str, str]:
+    """Extracts granular building/unit/floor/room sub-parts for future schema re-projection."""
+    sub: Dict[str, str] = {}
+    m_b = re.search(r"([A-Za-z0-9东东西南北]+(?:栋|棟|幢|座|号楼|號樓)|(?:Block|Tower|Bldg)\s+[A-Za-z0-9]+)", unit)
+    if m_b:
+        sub["building"] = m_b.group(1)
+    m_u = re.search(r"([0-9]+(?:单元|單元|期)|(?:Unit)\s+[A-Za-z0-9]+)", unit)
+    if m_u:
+        sub["unitNo"] = m_u.group(1)
+    m_f = re.search(r"([0-9\*]+(?:楼|樓|层|層)|(?:Fl\.?|Floor)\s*[0-9\*]+)", unit)
+    if m_f:
+        sub["floor"] = m_f.group(1)
+    m_r = re.search(r"([0-9A-Za-z\*]+(?:室|房|户|戶|舖)|(?:Rm|Room|Suite|Ste\.?|Apt\.?|Flat)\s+[0-9A-Za-z\*]+)", unit)
+    if m_r:
+        sub["room"] = m_r.group(1)
+    return sub
+
+
+def _mask_address_chunk(slot: AddressSlot, value: str, rng: random.Random) -> Tuple[str, bool]:
+    """Applies realistic `*` masking to address detail slots while preserving suffixes."""
+    if "*" in value or len(value) < 2:
+        return value, False
+    if slot == "HOUSE_NO":
+        if value.endswith(("号", "號")):
+            return "**" + value[-1], True
+        if value[0].isdigit():
+            return "***", True
+    elif slot == "ROAD":
+        if value.endswith(("路", "街", "道", "段")):
+            return "***" + value[-1], True
+        words = value.split()
+        if len(words) >= 2:
+            return "*** " + words[-1], True
+    elif slot == "UNIT":
+        m = re.search(r"(\d{2,4})(室|房|樓|楼)", value)
+        if m:
+            return value[: m.start(1)] + "***" + m.group(2) + value[m.end() :], True
+        m_en = re.search(r"(\d+[A-Za-z]?)$", value)
+        if m_en:
+            return value[: m_en.start(1)] + "***", True
+    return value, False
+
+
+def _pick_zh_hans_mobile(gaz: AddressGazetteer, rng: random.Random) -> Tuple[str, str, Optional[str]]:
+    mb_cfg = gaz.raw["contacts"]["mobiles"]["zh_hans"]
+    cat = rng.choice(["standard", "virtual_ext", "cn_700", "cn_95013"])
+    num = rng.choice(mb_cfg[cat])
+    ext: Optional[str] = None
+    m_ext = re.search(r"(?:-|转|轉|#|,)([0-9\*]{3,6})$", num)
+    if m_ext and cat in ("virtual_ext", "cn_700"):
+        ext = m_ext.group(1)
+    return num, cat, ext
+
+
+def _extract_landline_ext(num: str) -> Optional[str]:
+    m = re.search(r"(?:转|轉|#|ext\.?\s*|-(?=\d{2,4}$))([0-9\*]{2,5})$", num, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
 def _build_zh_hans_split(
     gaz: AddressGazetteer,
     split: SplitName,
@@ -118,12 +186,15 @@ def _build_zh_hans_split(
     rng: random.Random,
 ) -> List[AddressDatasetRecord]:
     zh = gaz.raw["zh_hans"]
+    contacts = gaz.raw["contacts"]
     regions = [r for r in zh["regions"] if r["split"] == split]
     roads = list(zh["road_pools"][split])
     houses = zh["house_numbers"]
     units = zh["units"]
     noises = zh["noise_phrases"]
     typo_pairs = zh["typo_replacements"]
+    recips = list(contacts["recipients"]["zh_hans"][split])
+    landlines = list(contacts["landlines"]["zh_hans"])
 
     records: List[AddressDatasetRecord] = []
     seen_texts: Set[str] = set()
@@ -132,10 +203,11 @@ def _build_zh_hans_split(
         "zh_hans_abbr_missing_admin",
         "zh_hans_nospace_long",
         "zh_hans_typo",
+        "zh_hans_contact_masked",
     ]
 
     attempts = 0
-    while len(records) < count and attempts < count * 8:
+    while len(records) < count and attempts < count * 10:
         attempts += 1
         regime = regimes[len(records) % len(regimes)]
         reg = rng.choice(regions)
@@ -151,6 +223,8 @@ def _build_zh_hans_split(
         a3 = dist["admin3"]
         has_noise = False
         has_typo = False
+        sub_parts = _extract_unit_sub_parts(unit)
+        masked_fields: List[str] = []
 
         parts: List[Tuple[Optional[AddressSlot], str]] = []
         if regime == "zh_hans_standard":
@@ -212,7 +286,18 @@ def _build_zh_hans_split(
                 ("UNIT", unit),
                 ("POI_NOISE", noise),
             ])
-        else:  # zh_hans_typo
+            if rng.random() < 0.45:
+                rec = rng.choice(recips)
+                mob, mtype, mext = _pick_zh_hans_mobile(gaz, rng)
+                sub_parts["mobileType"] = mtype
+                if mext:
+                    sub_parts["mobileExt"] = mext
+                if "*" in rec:
+                    masked_fields.append("RECIPIENT")
+                if "*" in mob:
+                    masked_fields.append("MOBILE")
+                parts.extend([(None, " "), ("RECIPIENT", rec), (None, " "), ("MOBILE", mob)])
+        elif regime == "zh_hans_typo":
             town_t, ok1 = _inject_typo(town, typo_pairs, rng)
             road_t, ok2 = _inject_typo(road, typo_pairs, rng) if not ok1 else (road, False)
             unit_t, ok3 = _inject_typo(unit, typo_pairs, rng) if not (ok1 or ok2) else (unit, False)
@@ -229,6 +314,80 @@ def _build_zh_hans_split(
             ])
             if rng.random() < 0.4:
                 parts.append(("POSTCODE", postcode))
+        else:  # zh_hans_contact_masked: head / tail / labelled / dual-phone / detail masking
+            rec = rng.choice(recips)
+            mob, mtype, mext = _pick_zh_hans_mobile(gaz, rng)
+            land = rng.choice(landlines)
+            lext = _extract_landline_ext(land)
+            sub_parts["mobileType"] = mtype
+            if mext:
+                sub_parts["mobileExt"] = mext
+            if "*" in rec:
+                masked_fields.append("RECIPIENT")
+
+            road_m, house_m, unit_m = road, house, unit
+            if rng.random() < 0.45:
+                house_m, ok_hm = _mask_address_chunk("HOUSE_NO", house, rng)
+                if ok_hm:
+                    masked_fields.append("HOUSE_NO")
+            if rng.random() < 0.35:
+                unit_m, ok_um = _mask_address_chunk("UNIT", unit, rng)
+                if ok_um:
+                    masked_fields.append("UNIT")
+            if rng.random() < 0.25:
+                road_m, ok_rm = _mask_address_chunk("ROAD", road, rng)
+                if ok_rm:
+                    masked_fields.append("ROAD")
+
+            addr_parts: List[Tuple[Optional[AddressSlot], str]] = []
+            if a1 != a2:
+                addr_parts.append(("ADMIN1", a1))
+            addr_parts.extend([
+                ("ADMIN2", a2),
+                ("ADMIN3", a3),
+                ("TOWN", town),
+                ("ROAD", road_m),
+                ("HOUSE_NO", house_m),
+                ("UNIT", unit_m),
+            ])
+
+            layout = rng.choice(["head_mobile", "tail_mobile", "tail_landline", "labelled_dual", "glued_tail"])
+            if layout == "head_mobile":
+                if "*" in mob:
+                    masked_fields.append("MOBILE")
+                parts.extend([("RECIPIENT", rec), (None, " "), ("MOBILE", mob), (None, " ")])
+                parts.extend(addr_parts)
+            elif layout == "tail_mobile":
+                if "*" in mob:
+                    masked_fields.append("MOBILE")
+                parts.extend(addr_parts)
+                parts.extend([(None, " "), ("RECIPIENT", rec), (None, "收 "), ("MOBILE", mob)])
+            elif layout == "tail_landline":
+                if "*" in land:
+                    masked_fields.append("LANDLINE")
+                if lext:
+                    sub_parts["landlineExt"] = lext
+                parts.extend(addr_parts)
+                parts.extend([(None, " "), ("RECIPIENT", rec), (None, " Tel:"), ("LANDLINE", land)])
+            elif layout == "labelled_dual":
+                if "*" in mob:
+                    masked_fields.append("MOBILE")
+                if "*" in land:
+                    masked_fields.append("LANDLINE")
+                if lext:
+                    sub_parts["landlineExt"] = lext
+                parts.extend([
+                    (None, "收件人:"), ("RECIPIENT", rec),
+                    (None, " 手机:"), ("MOBILE", mob),
+                    (None, " 固话:"), ("LANDLINE", land),
+                    (None, " 地址:"),
+                ])
+                parts.extend(addr_parts)
+            else:  # glued_tail (no-space glued recipient + mobile)
+                if "*" in mob:
+                    masked_fields.append("MOBILE")
+                parts.extend(addr_parts)
+                parts.extend([("RECIPIENT", rec), ("MOBILE", mob)])
 
         ex = _assemble_example(parts, "zh_hans", sep="")
         if ex.text in seen_texts:
@@ -243,6 +402,8 @@ def _build_zh_hans_split(
                 road_key=f"zh_hans:{road}",
                 has_noise=has_noise,
                 has_typo=has_typo,
+                sub_parts=tuple(sorted(sub_parts.items())),
+                masked_fields=tuple(sorted(set(masked_fields))),
             )
         )
     return records
@@ -255,12 +416,16 @@ def _build_zh_hant_split(
     rng: random.Random,
 ) -> List[AddressDatasetRecord]:
     zh = gaz.raw["zh_hant"]
+    contacts = gaz.raw["contacts"]
     regions = [r for r in zh["regions"] if r["split"] == split]
     tw_regs = [r for r in regions if r["subregion"] == "tw"]
     hk_regs = [r for r in regions if r["subregion"] == "hk"]
     mo_regs = [r for r in regions if r["subregion"] == "mo"]
 
     noises = zh["noise_phrases"]
+    recips = list(contacts["recipients"]["zh_hant"][split])
+    mobiles = list(contacts["mobiles"]["zh_hant"])
+    landlines = list(contacts["landlines"]["zh_hant"])
     records: List[AddressDatasetRecord] = []
     seen_texts: Set[str] = set()
 
@@ -277,6 +442,7 @@ def _build_zh_hant_split(
         attempts += 1
         sub = sub_cycle[len(records) % len(sub_cycle)]
         has_noise = False
+        masked_fields: List[str] = []
 
         if sub == "tw":
             reg = rng.choice(tw_regs)
@@ -285,6 +451,11 @@ def _build_zh_hant_split(
             road = rng.choice(zh["road_pools"]["tw"][split])
             house = rng.choice(zh["tw_houses"])
             unit = rng.choice(zh["tw_units"])
+            sub_parts = _extract_unit_sub_parts(unit)
+            if rng.random() < 0.15:
+                house, ok_h = _mask_address_chunk("HOUSE_NO", house, rng)
+                if ok_h:
+                    masked_fields.append("HOUSE_NO")
             parts: List[Tuple[Optional[AddressSlot], str]] = []
             if rng.random() < 0.6:
                 parts.append(("POSTCODE", dist["postcode"]))
@@ -295,7 +466,7 @@ def _build_zh_hant_split(
             if rng.random() < 0.45:
                 parts.append(("TOWN", town))
             parts.extend([("ROAD", road), ("HOUSE_NO", house), ("UNIT", unit)])
-            if rng.random() < 0.25:
+            if rng.random() < 0.20:
                 has_noise = True
                 parts.append(("POI_NOISE", rng.choice(noises)))
             regime = "zh_hant_tw_lane_alley"
@@ -305,6 +476,7 @@ def _build_zh_hant_split(
             road = rng.choice(zh["road_pools"]["hk"][split])
             house = rng.choice(["18號", "68號", "128號", "256號", "688號"])
             unit = rng.choice(zh["hk_estates_units"])
+            sub_parts = _extract_unit_sub_parts(unit)
             parts = [
                 ("COUNTRY", reg["country"]),
                 ("ADMIN2", reg["admin2"]),
@@ -313,7 +485,7 @@ def _build_zh_hant_split(
                 ("HOUSE_NO", house),
                 ("UNIT", unit),
             ]
-            if rng.random() < 0.25:
+            if rng.random() < 0.20:
                 has_noise = True
                 parts.append(("POI_NOISE", rng.choice(noises)))
             regime = "zh_hant_hk_estate"
@@ -323,6 +495,7 @@ def _build_zh_hant_split(
             road = rng.choice(zh["road_pools"]["mo"][split])
             house = rng.choice(zh["mo_houses"])
             unit = rng.choice(zh["mo_units"])
+            sub_parts = _extract_unit_sub_parts(unit)
             parts = [
                 ("COUNTRY", reg["country"]),
                 ("ADMIN2", reg["admin2"]),
@@ -331,10 +504,29 @@ def _build_zh_hant_split(
                 ("HOUSE_NO", house),
                 ("UNIT", unit),
             ]
-            if rng.random() < 0.25:
+            if rng.random() < 0.20:
                 has_noise = True
                 parts.append(("POI_NOISE", rng.choice(noises)))
             regime = "zh_hant_mo_parish"
+
+        # Inject Traditional contact (recipient + mobile/landline) on ~35% of records
+        if rng.random() < 0.35:
+            rec = rng.choice(recips)
+            if "*" in rec:
+                masked_fields.append("RECIPIENT")
+            if rng.random() < 0.65:
+                mob = rng.choice(mobiles)
+                if "*" in mob:
+                    masked_fields.append("MOBILE")
+                parts.extend([(None, " "), ("RECIPIENT", rec), (None, "收 "), ("MOBILE", mob)])
+            else:
+                land = rng.choice(landlines)
+                if "*" in land:
+                    masked_fields.append("LANDLINE")
+                lext = _extract_landline_ext(land)
+                if lext:
+                    sub_parts["landlineExt"] = lext
+                parts.extend([(None, " "), ("RECIPIENT", rec), (None, " Tel:"), ("LANDLINE", land)])
 
         ex = _assemble_example(parts, "zh_hant", sep="")
         if ex.text in seen_texts:
@@ -349,6 +541,8 @@ def _build_zh_hant_split(
                 road_key=f"zh_hant:{sub}:{road}",
                 has_noise=has_noise,
                 has_typo=False,
+                sub_parts=tuple(sorted(sub_parts.items())),
+                masked_fields=tuple(sorted(set(masked_fields))),
             )
         )
     return records
@@ -361,11 +555,15 @@ def _build_en_split(
     rng: random.Random,
 ) -> List[AddressDatasetRecord]:
     en = gaz.raw["en"]
+    contacts = gaz.raw["contacts"]
     regions = [r for r in en["regions"] if r["split"] == split]
     roads = list(en["road_pools"][split])
     houses = en["house_numbers"]
     units = en["units"]
     noises = en["noise_phrases"]
+    recips = list(contacts["recipients"]["en"][split])
+    mobiles = list(contacts["mobiles"]["en"])
+    landlines = list(contacts["landlines"]["en"])
 
     records: List[AddressDatasetRecord] = []
     seen_texts: Set[str] = set()
@@ -374,6 +572,7 @@ def _build_en_split(
         "en_uk_postcode",
         "en_ca_au_abbr",
         "en_noisy_nocomma_mixedcase",
+        "en_contact_masked",
     ]
 
     attempts = 0
@@ -398,6 +597,8 @@ def _build_en_split(
         admin1 = reg["admin1"] if rng.random() < 0.75 else reg["admin1_full"]
         city = reg["admin2"]
         has_noise = False
+        sub_parts = _extract_unit_sub_parts(unit)
+        masked_fields: List[str] = []
 
         # Occasionally expand or add dot to road abbreviation
         road = road_base
@@ -408,7 +609,6 @@ def _build_en_split(
 
         parts: List[Tuple[Optional[AddressSlot], str]] = []
         if regime == "en_noisy_nocomma_mixedcase":
-            # Missing commas + mixed/upper/lower case + noise
             has_noise = True
             case_mode = rng.choice(["lower", "upper", "mixed"])
             def _case(s: str) -> str:
@@ -427,6 +627,48 @@ def _build_en_split(
                 ("COUNTRY", _case(country)),
                 ("POI_NOISE", rng.choice(noises)),
             ]
+        elif regime == "en_contact_masked":
+            rec = rng.choice(recips)
+            if "*" in rec:
+                masked_fields.append("RECIPIENT")
+            unit_m, house_m = unit, house
+            if rng.random() < 0.4:
+                unit_m, ok_u = _mask_address_chunk("UNIT", unit, rng)
+                if ok_u:
+                    masked_fields.append("UNIT")
+            if rng.random() < 0.3:
+                house_m, ok_h = _mask_address_chunk("HOUSE_NO", house, rng)
+                if ok_h:
+                    masked_fields.append("HOUSE_NO")
+            parts = [
+                (None, "Attn:"),
+                ("RECIPIENT", rec),
+                (None, ","),
+                ("UNIT", unit_m),
+                (None, ","),
+                ("HOUSE_NO", house_m),
+                ("ROAD", road),
+                (None, ","),
+                ("ADMIN2", city),
+                (None, ","),
+                ("ADMIN1", admin1),
+                ("POSTCODE", postcode),
+                (None, ","),
+                ("COUNTRY", country),
+            ]
+            if rng.random() < 0.70:
+                land = rng.choice(landlines)
+                if "*" in land:
+                    masked_fields.append("LANDLINE")
+                lext = _extract_landline_ext(land)
+                if lext:
+                    sub_parts["landlineExt"] = lext
+                parts.extend([(None, "Tel:"), ("LANDLINE", land)])
+            else:
+                mob = rng.choice(mobiles)
+                if "*" in mob:
+                    masked_fields.append("MOBILE")
+                parts.extend([(None, "Mobile:"), ("MOBILE", mob)])
         elif regime == "en_uk_postcode":
             parts = [
                 ("UNIT", unit),
@@ -471,6 +713,8 @@ def _build_en_split(
                 road_key=f"en:{road_base}",
                 has_noise=has_noise,
                 has_typo=False,
+                sub_parts=tuple(sorted(sub_parts.items())),
+                masked_fields=tuple(sorted(set(masked_fields))),
             )
         )
     return records
@@ -483,11 +727,13 @@ def _build_mixed_split(
     rng: random.Random,
 ) -> List[AddressDatasetRecord]:
     templates = list(gaz.raw["mixed"]["templates"][split])
+    contacts = gaz.raw["contacts"]
     noises = (
         list(gaz.raw["zh_hans"]["noise_phrases"])
         + list(gaz.raw["zh_hant"]["noise_phrases"])
         + list(gaz.raw["en"]["noise_phrases"])
     )
+    recips = list(contacts["recipients"]["zh_hans"][split]) + list(contacts["recipients"]["zh_hant"][split])
     house_suffixes_en = ["12", "28", "56", "88", "108", "228", "368", "688", "909"]
     unit_variants = [
         "Flat 12A", "Unit 9B", "Suite 2108", "Block B 801室", "Tower A 1502室",
@@ -504,7 +750,9 @@ def _build_mixed_split(
         suffix = "號" if "號" in tpl["house"] else "号"
         house = f"{num}{suffix}"
         unit = rng.choice(unit_variants)
-        has_noise = rng.random() < 0.45
+        has_noise = rng.random() < 0.35
+        sub_parts = _extract_unit_sub_parts(unit)
+        masked_fields: List[str] = []
 
         parts: List[Tuple[Optional[AddressSlot], str]] = [
             ("COUNTRY", tpl["country"]),
@@ -518,6 +766,23 @@ def _build_mixed_split(
             parts.append(("POSTCODE", tpl["postcode"]))
         if has_noise:
             parts.append(("POI_NOISE", rng.choice(noises)))
+        if rng.random() < 0.45:
+            rec = rng.choice(recips)
+            if "*" in rec:
+                masked_fields.append("RECIPIENT")
+            if rng.random() < 0.65:
+                mob, mtype, mext = _pick_zh_hans_mobile(gaz, rng)
+                sub_parts["mobileType"] = mtype
+                if mext:
+                    sub_parts["mobileExt"] = mext
+                if "*" in mob:
+                    masked_fields.append("MOBILE")
+                parts.extend([("RECIPIENT", rec), ("MOBILE", mob)])
+            else:
+                land = rng.choice(contacts["landlines"]["zh_hant"])
+                if "*" in land:
+                    masked_fields.append("LANDLINE")
+                parts.extend([("RECIPIENT", rec), (None, "Tel:"), ("LANDLINE", land)])
 
         ex = _assemble_example(parts, "mixed", sep=" ")
         if ex.text in seen_texts:
@@ -532,6 +797,8 @@ def _build_mixed_split(
                 road_key=f"mixed:{tpl['road']}",
                 has_noise=has_noise,
                 has_typo=False,
+                sub_parts=tuple(sorted(sub_parts.items())),
+                masked_fields=tuple(sorted(set(masked_fields))),
             )
         )
     return records
@@ -760,3 +1027,135 @@ def evaluate_m2_by_group(
         "by_script": by_script,
         "by_regime": by_regime,
     }
+
+
+def _record_to_jsonl_obj(rec: AddressDatasetRecord, rec_id: str) -> Dict[str, Any]:
+    return {
+        "id": rec_id,
+        "split": rec.split,
+        "script": rec.example.script,
+        "regime": rec.regime,
+        "text": rec.example.text,
+        "cityDistrictKey": rec.city_district_key,
+        "roadKey": rec.road_key,
+        "hasNoise": rec.has_noise,
+        "hasTypo": rec.has_typo,
+        "maskedFields": list(rec.masked_fields),
+        "subParts": dict(rec.sub_parts),
+        "spans": [
+            {"slot": s.slot, "start": s.start, "end": s.end, "text": s.text}
+            for s in rec.example.spans
+        ],
+    }
+
+
+def _jsonl_obj_to_record(obj: Dict[str, Any], default_split: SplitName = "train") -> AddressDatasetRecord:
+    spans = tuple(
+        AddressSpan(slot=s["slot"], start=int(s["start"]), end=int(s["end"]), text=str(s["text"]))
+        for s in obj["spans"]
+    )
+    ex = AddressExample(text=str(obj["text"]), script=obj["script"], spans=spans)
+    sub_d = obj.get("subParts") or {}
+    return AddressDatasetRecord(
+        example=ex,
+        split=str(obj.get("split", default_split)),
+        regime=str(obj.get("regime", "custom")),
+        city_district_key=str(obj.get("cityDistrictKey", f"custom:{ex.script}")),
+        road_key=str(obj.get("roadKey", f"custom:{ex.script}:{obj.get('id', '0')}")),
+        has_noise=bool(obj.get("hasNoise", False)),
+        has_typo=bool(obj.get("hasTypo", False)),
+        sub_parts=tuple(sorted((str(k), str(v)) for k, v in sub_d.items())),
+        masked_fields=tuple(str(x) for x in obj.get("maskedFields", [])),
+    )
+
+
+def save_address_dataset_dir(
+    bundle: AddressDatasetBundle,
+    dataset_dir: Path = DEFAULT_DATASET_DIR,
+) -> Path:
+    """
+    Persists the v2 13-slot dataset splits (`train.jsonl`, `calibration.jsonl`, `holdout.jsonl`)
+    plus `manifest.json` (with SHA-256 checksums and zero-leakage isolation report), and ensures
+    `custom_train.jsonl` exists for user-appended real-world examples.
+    """
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    file_hashes: Dict[str, str] = {}
+    counts: Dict[str, int] = {}
+
+    for split_name, rows in (
+        ("train", bundle.train),
+        ("calibration", bundle.calibration),
+        ("holdout", bundle.independent_holdout),
+    ):
+        p = dataset_dir / f"{split_name}.jsonl"
+        lines = [
+            json.dumps(_record_to_jsonl_obj(rec, f"{rec.example.script}_{split_name}_{idx:04d}"), ensure_ascii=False)
+            for idx, rec in enumerate(rows)
+        ]
+        content = ("\n".join(lines) + "\n") if lines else ""
+        p.write_text(content, encoding="utf-8")
+        file_hashes[f"{split_name}.jsonl"] = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        counts[split_name] = len(rows)
+
+    custom_path = dataset_dir / "custom_train.jsonl"
+    if not custom_path.exists():
+        custom_path.write_text("", encoding="utf-8")
+
+    manifest = {
+        "schemaVersion": DATASET_SCHEMA_VERSION,
+        "contractId": "mns.address_bioes.v2",
+        "seed": bundle.seed,
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+        "counts": counts,
+        "scriptCounts": bundle.isolation.script_counts,
+        "zeroLeakage": bundle.isolation.zero_leakage,
+        "fileChecksums": file_hashes,
+        "customTrainFile": "custom_train.jsonl",
+    }
+    (dataset_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return dataset_dir
+
+
+def load_address_dataset_dir(
+    dataset_dir: Path = DEFAULT_DATASET_DIR,
+    *,
+    include_custom: bool = True,
+) -> AddressDatasetBundle:
+    """Loads persisted v2 JSONL splits from disk and optionally merges `custom_train.jsonl`."""
+    manifest = json.loads((dataset_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    def _read_jsonl(path: Path, split_name: SplitName) -> List[AddressDatasetRecord]:
+        out: List[AddressDatasetRecord] = []
+        if not path.exists():
+            return out
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            rec = _jsonl_obj_to_record(json.loads(line), default_split=split_name)
+            toks = tokenize_address(rec.example.text)
+            tags = spans_to_bioes(toks, rec.example.spans)
+            if has_illegal_bioes_sequence(tags):
+                raise ValueError(f"非法 BIOES 标注行: {rec.example.text}")
+            out.append(rec)
+        return out
+
+    train = _read_jsonl(dataset_dir / "train.jsonl", "train")
+    if include_custom:
+        custom_rows = _read_jsonl(dataset_dir / "custom_train.jsonl", "train")
+        train.extend(custom_rows)
+    calibration = _read_jsonl(dataset_dir / "calibration.jsonl", "calibration")
+    holdout = _read_jsonl(dataset_dir / "holdout.jsonl", "holdout")
+
+    isolation = verify_dataset_isolation(train, calibration, holdout)
+    poisoned = build_poisoned_address_sets(holdout, per_attack=min(24, len(holdout)))
+    return AddressDatasetBundle(
+        seed=int(manifest.get("seed", 202604)),
+        train=tuple(train),
+        calibration=tuple(calibration),
+        independent_holdout=tuple(holdout),
+        poisoned_sets=poisoned,
+        isolation=isolation,
+    )

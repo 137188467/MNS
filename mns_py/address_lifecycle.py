@@ -96,7 +96,7 @@ def build_poisoned_sequence_packet(
     source_expert_id: str,
     target_expert_id: str,
     poisoned_records: Sequence[PoisonedAddressRecord],
-    contract_id: str = "mns.address_bioes.v1",
+    contract_id: str = "mns.address_bioes.v2",
     packet_id: Optional[str] = None,
     tamper_checksum: bool = False,
 ) -> KnowledgePacket:

@@ -195,6 +195,20 @@ export class AddressGazetteer {
       return val;
     }
     if (slot === 'POSTCODE') return val.toUpperCase();
+    if (slot === 'RECIPIENT') {
+      return val.replace(/(?:转交|轉交|收)$/, '').trim();
+    }
+    if (slot === 'MOBILE') {
+      let norm = val.replace(/\s*(?:分机|分機|转|轉|#|,)\s*/g, '-');
+      norm = norm.replace(/\s*-\s*/g, '-');
+      norm = norm.replace(/^700-((?:\d|\*){8})-/g, '700$1-');
+      return norm.trim();
+    }
+    if (slot === 'LANDLINE') {
+      let norm = val.replace(/\s*(?:分机|分機|转|轉|#|ext\.?)\s*/gi, '-');
+      norm = norm.replace(/\s*-\s*/g, '-');
+      return norm.trim();
+    }
     return val;
   }
 

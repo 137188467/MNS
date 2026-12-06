@@ -1,0 +1,1154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MNS 2.0 多神经网络协作系统 — 工作原理与多专家 I/O 图解</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --card: #ffffff;
+      --border: #d8e0ec;
+      --card-border: #e6ecf5;
+      --fg: #0f172a;
+      --muted: #475569;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --secondary: #eff4ff;
+      --secondary-fg: #1e40af;
+      --code-fg: #0f4c81;
+      --c1: #2563eb;
+      --c2: #7c3aed;
+      --c3: #0891b2;
+      --c4: #059669;
+      --c5: #db2777;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --err: #dc2626;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0b1120;
+        --card: #111827;
+        --border: #263248;
+        --card-border: #1e293b;
+        --fg: #f1f5f9;
+        --muted: #94a3b8;
+        --primary: #3b82f6;
+        --primary-fg: #ffffff;
+        --secondary: #1e293b;
+        --secondary-fg: #93c5fd;
+        --code-fg: #7dd3fc;
+        --c1: #60a5fa;
+        --c2: #a78bfa;
+        --c3: #22d3ee;
+        --c4: #34d399;
+        --c5: #f472b6;
+        --ok: #4ade80;
+        --warn: #fbbf24;
+        --err: #f87171;
+        --shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #263248;
+      --card-border: #1e293b;
+      --fg: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-fg: #ffffff;
+      --secondary: #1e293b;
+      --secondary-fg: #93c5fd;
+      --code-fg: #7dd3fc;
+      --c1: #60a5fa;
+      --c2: #a78bfa;
+      --c3: #22d3ee;
+      --c4: #34d399;
+      --c5: #f472b6;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .page {
+      max-width: 1540px;
+      margin: 0 auto;
+      padding: 16px 20px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: var(--shadow);
+      padding: 16px;
+      min-width: 0;
+    }
+
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .title-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      padding: 2px 10px;
+      border-radius: 999px;
+      background: var(--secondary);
+      color: var(--secondary-fg);
+      border: 1px solid var(--border);
+    }
+
+    .subtitle {
+      margin: 6px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+
+    .stat-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .stat-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--fg);
+    }
+
+    .theme-btn, .reset-btn {
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .theme-btn:hover, .reset-btn:hover { background: var(--secondary); }
+
+    .scenario-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      overflow-x: auto;
+      white-space: nowrap;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--card-border);
+    }
+
+    .scenario-label {
+      font-size: 12px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .scenario-btn {
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      flex-shrink: 0;
+    }
+    .scenario-btn:hover { background: var(--secondary); }
+    .scenario-btn.active {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+
+    /* IO Strip */
+    .io-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .io-title { font-size: 13px; font-weight: 600; }
+    .io-badge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--c1);
+    }
+    .io-why { font-size: 12px; color: var(--muted); }
+
+    .io-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .io-box {
+      background: var(--bg);
+      border: 1px solid var(--card-border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      min-width: 0;
+    }
+    .io-box-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+      margin-bottom: 5px;
+    }
+    .io-box-body {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--fg);
+      word-break: break-word;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Main Workspace Grid */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 368px;
+      gap: 16px;
+      align-items: start;
+    }
+
+    .svg-wrap {
+      width: 100%;
+      overflow-x: auto;
+      padding-bottom: 4px;
+    }
+    .svg-wrap svg {
+      width: 100%;
+      min-width: 960px;
+      height: auto;
+      display: block;
+      user-select: none;
+    }
+
+    .legend {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--card-border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 20px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .legend-line { width: 14px; height: 2px; display: inline-block; border-radius: 2px; }
+
+    /* Inspector */
+    .inspector-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--card-border);
+      margin-bottom: 12px;
+    }
+    .inspector-title {
+      margin: 6px 0 0;
+      font-size: 15px;
+      font-weight: 650;
+    }
+    .inspector-summary {
+      margin: 0 0 12px;
+      font-size: 12.5px;
+      line-height: 1.6;
+    }
+    .detail-io {
+      background: var(--bg);
+      border: 1px solid var(--card-border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      margin-bottom: 8px;
+    }
+    .detail-io-label {
+      font-size: 12px;
+      font-weight: 650;
+      margin-bottom: 3px;
+    }
+    .detail-io-val { font-size: 12px; line-height: 1.55; }
+    .section-kicker {
+      margin: 12px 0 6px;
+      font-size: 12px;
+      font-weight: 650;
+      color: var(--muted);
+      letter-spacing: 0.03em;
+    }
+    .detail-list {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 12px;
+      line-height: 1.65;
+    }
+    .detail-list li + li { margin-top: 4px; }
+    .file-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding-top: 4px;
+    }
+    .file-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--code-fg);
+    }
+
+    @keyframes flowDash {
+      to { stroke-dashoffset: -28; }
+    }
+    .flow-active {
+      stroke-dasharray: 8 6;
+      animation: flowDash 0.85s linear infinite;
+    }
+    .node-group {
+      cursor: pointer;
+      transition: opacity 0.22s ease;
+    }
+    .node-group:hover .node-box { stroke-width: 2.3; }
+    .dimmed { opacity: 0.24; }
+    .edge-path { transition: opacity 0.22s ease, stroke-width 0.22s ease; }
+    .edge-dimmed { opacity: 0.13; }
+
+    @media (max-width: 1240px) {
+      .workspace { grid-template-columns: 1fr; }
+      .io-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 640px) {
+      .page { padding: 12px; }
+      .io-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+
+    <!-- Header -->
+    <header class="card">
+      <div class="header-top">
+        <div style="min-width:0; flex:1;">
+          <div class="title-row">
+            <h1>MNS 2.0（多神经网络协作系统）工作原理图</h1>
+            <span class="pill">mns.address_bioes.v2 · 13 槽位 · 53 BIOES · 112 维特征</span>
+          </div>
+          <p class="subtitle">
+            已同步 <strong>M0–M7 / MNS 2.0</strong> 全部代码：收件人、手机号/电商虚拟号/700专号/95013/固话与全字段 <code class="mono" style="color:var(--code-fg)">*</code> 脱敏全量进入多专家神经标注，配套持久化 JSONL 数据集与 Ed25519 签名 Bundle v2。切换下方场景即可实时看到<strong>多专家的输入、内部协作与输出</strong>。
+          </p>
+        </div>
+        <div class="stat-row">
+          <span class="stat-chip">契约 <strong style="color:var(--c1)">13槽位/53类</strong></span>
+          <span class="stat-chip">双端测试 <strong style="color:var(--ok)">51 Py + 29 TS</strong></span>
+          <span class="stat-chip">双端误差 <strong style="color:var(--c2)">&lt; 1e-12</strong></span>
+          <button id="theme-toggle" class="theme-btn" type="button">切换浅/深色</button>
+        </div>
+      </div>
+
+      <!-- Scenario Tabs -->
+      <div class="scenario-bar" id="scenario-bar">
+        <span class="scenario-label">运行路径与 I/O 演示：</span>
+        <button data-scenario="overview" class="scenario-btn" type="button">全景架构</button>
+        <button data-scenario="mono" class="scenario-btn" type="button">① 简体+虚拟号+脱敏 (Top-1)</button>
+        <button data-scenario="mixed" class="scenario-btn" type="button">② 香港中英混写+联系人 (Top-2)</button>
+        <button data-scenario="backtrack" class="scenario-btn" type="button">③ 故障回溯 + EMA 剪枝</button>
+        <button data-scenario="transfer" class="scenario-btn" type="button">④ 持久化数据 / 迁移蒸馏 / 热更新</button>
+      </div>
+    </header>
+
+    <!-- Live I/O Strip -->
+    <section class="card">
+      <div class="io-head">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+          <span class="io-title">数据流透明窗（实时拆解输入 → 多专家内部 → 最终输出）</span>
+          <span id="io-badge" class="io-badge"></span>
+        </div>
+        <span id="io-why" class="io-why"></span>
+      </div>
+
+      <div class="io-grid">
+        <div class="io-box">
+          <div class="io-box-head">
+            <strong style="color:var(--c1)">A. 系统输入（原始文本）</strong>
+            <span class="mono" style="color:var(--muted)">string</span>
+          </div>
+          <p id="io-in" class="io-box-body mono"></p>
+        </div>
+        <div class="io-box">
+          <div class="io-box-head">
+            <strong style="color:var(--c2)">B. 多专家的输入</strong>
+            <span class="mono" style="color:var(--muted)">N × 112 维</span>
+          </div>
+          <p id="io-exp-in" class="io-box-body"></p>
+        </div>
+        <div class="io-box">
+          <div class="io-box-head">
+            <strong style="color:var(--c3)">C. 多专家的协作与输出</strong>
+            <span class="mono" style="color:var(--muted)">N × 53 概率 → BIOES</span>
+          </div>
+          <p id="io-exp-out" class="io-box-body"></p>
+        </div>
+        <div class="io-box">
+          <div class="io-box-head">
+            <strong style="color:var(--ok)">D. 最终输出（13槽位JSON）</strong>
+            <span class="mono" style="color:var(--muted)">AddressCotResult</span>
+          </div>
+          <p id="io-final" class="io-box-body mono"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <section class="card">
+        <div class="svg-wrap">
+          <svg id="mns-svg" viewBox="0 0 1180 786" role="img" aria-label="MNS 2.0 多神经网络协作系统工作原理图">
+            <defs>
+              <marker id="arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--muted)" />
+              </marker>
+              <marker id="arr-c1" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--c1)" />
+              </marker>
+              <marker id="arr-c2" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--c2)" />
+              </marker>
+              <marker id="arr-c3" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--c3)" />
+              </marker>
+              <marker id="arr-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--warn)" />
+              </marker>
+              <marker id="arr-err" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--err)" />
+              </marker>
+              <marker id="arr-ok" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--ok)" />
+              </marker>
+            </defs>
+
+            <!-- Band 1 Container -->
+            <rect x="20" y="92" width="1100" height="374" rx="14" fill="var(--bg)" fill-opacity="0.7" stroke="var(--border)" stroke-width="1.2" />
+            <rect x="34" y="82" width="540" height="22" rx="6" fill="var(--card)" stroke="var(--c1)" stroke-width="1" />
+            <text x="46" y="97" font-size="12" font-weight="600" fill="var(--fg)">
+              主链路 A · 在线 4 步结构化思维链（CoT）与稀疏多专家协同标注（MNS 2.0）
+            </text>
+
+            <!-- Band 2 Container -->
+            <rect x="20" y="496" width="1100" height="272" rx="14" fill="var(--bg)" fill-opacity="0.7" stroke="var(--border)" stroke-width="1.2" />
+            <rect x="34" y="486" width="564" height="22" rx="6" fill="var(--card)" stroke="var(--c5)" stroke-width="1" />
+            <text x="46" y="501" font-size="12" font-weight="600" fill="var(--fg)">
+              主链路 B · 持久化 JSONL 演进、受控知识迁移 / CoT 蒸馏、CoW 门禁与原子热更新
+            </text>
+
+            <!-- Edges -->
+            <g id="edges-layer">
+              <path id="edge-entry-step1" class="edge-path" d="M 140 72 L 140 124" fill="none" stroke="var(--c1)" stroke-width="1.8" marker-end="url(#arr-c1)" />
+              <text x="150" y="108" font-size="12" fill="var(--muted)">rawText</text>
+              <path id="edge-parity-step2" class="edge-path" d="M 454 72 L 454 118" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-muted)" />
+              <path id="edge-bundle-load" class="edge-path" d="M 776 44 L 748 44" fill="none" stroke="var(--ok)" stroke-width="1.8" marker-end="url(#arr-ok)" />
+              <text x="762" y="34" text-anchor="middle" font-size="12" fill="var(--muted)">验签</text>
+
+              <path id="edge-step1-step2" class="edge-path" d="M 244 176 L 274 176" fill="none" stroke="var(--c1)" stroke-width="2" marker-end="url(#arr-c1)" />
+              <path id="edge-router-exp" class="edge-path" d="M 454 206 L 454 222" fill="none" stroke="var(--c2)" stroke-width="1.8" marker-end="url(#arr-c2)" />
+              <path id="edge-exp-viterbi" class="edge-path" d="M 454 342 L 454 358" fill="none" stroke="var(--c2)" stroke-width="1.8" marker-end="url(#arr-c2)" />
+
+              <path id="edge-step2-step3" class="edge-path" d="M 632 204 L 664 204" fill="none" stroke="var(--c2)" stroke-width="2" marker-end="url(#arr-c2)" />
+              <text x="648" y="196" text-anchor="middle" font-size="12" fill="var(--muted)">初稿</text>
+              <path id="edge-step3-backtrack" class="edge-path" d="M 664 258 L 632 258" fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr-warn)" />
+              <text x="648" y="276" text-anchor="middle" font-size="12" font-weight="600" fill="var(--warn)">回溯</text>
+
+              <path id="edge-step3-gaz" class="edge-path" d="M 772 312 L 772 336" fill="none" stroke="var(--c3)" stroke-width="1.8" marker-start="url(#arr-c3)" marker-end="url(#arr-c3)" />
+              <path id="edge-step3-step4" class="edge-path" d="M 880 204 L 912 204" fill="none" stroke="var(--c3)" stroke-width="2" marker-end="url(#arr-c3)" />
+              <path id="edge-step3-ema" class="edge-path" d="M 880 286 L 896 286 L 896 378 L 912 378" fill="none" stroke="var(--warn)" stroke-width="1.8" marker-end="url(#arr-warn)" />
+              <path id="edge-ema-router" class="edge-path" d="M 1006 424 L 1006 448 L 454 448 L 454 426" fill="none" stroke="var(--warn)" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arr-warn)" />
+              <text x="730" y="443" text-anchor="middle" font-size="12" fill="var(--warn)">回溯/冲突实时反馈 → EMA 边权降权并剪枝故障专家边</text>
+
+              <path id="edge-cot-to-packet" class="edge-path" d="M 1100 264 L 1111 264 L 1111 480 L 140 480 L 140 526" fill="none" stroke="var(--c5)" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arr-c1)" />
+              <rect x="610" y="468" width="356" height="20" rx="5" fill="var(--card)" />
+              <text x="788" y="482" text-anchor="middle" font-size="12" fill="var(--muted)">CoT 教师轨迹 / 跨语伪标签 / 线上难例 → custom_train.jsonl</text>
+
+              <path id="edge-pkt-guard" class="edge-path" d="M 240 604 L 266 604" fill="none" stroke="var(--c5)" stroke-width="2" marker-end="url(#arr-c1)" />
+              <path id="edge-guard-cow" class="edge-path" d="M 468 604 L 494 604" fill="none" stroke="var(--c2)" stroke-width="2" marker-end="url(#arr-c2)" />
+              <path id="edge-cow-gate" class="edge-path" d="M 702 604 L 728 604" fill="none" stroke="var(--c2)" stroke-width="2" marker-end="url(#arr-c2)" />
+              <path id="edge-gate-commit" class="edge-path" d="M 910 604 L 936 604" fill="none" stroke="var(--ok)" stroke-width="2" marker-end="url(#arr-ok)" />
+              <path id="edge-guard-reject" class="edge-path" d="M 368 684 L 368 708" fill="none" stroke="var(--err)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-err)" />
+              <path id="edge-gate-rollback" class="edge-path" d="M 820 684 L 820 708" fill="none" stroke="var(--err)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-err)" />
+
+              <path id="edge-commit-bundle" class="edge-path" d="M 1098 604 L 1150 604 L 1150 44 L 1122 44" fill="none" stroke="var(--ok)" stroke-width="2.2" marker-end="url(#arr-ok)" />
+              <text x="1164" y="330" text-anchor="middle" font-size="12" font-weight="600" fill="var(--ok)" transform="rotate(90 1164 330)">
+                原子热更新 · Ed25519 重签 Bundle v2 落盘
+              </text>
+            </g>
+
+            <!-- Band 0 Nodes -->
+            <g class="node-group" data-node="entry">
+              <rect class="node-box" x="20" y="16" width="340" height="56" rx="10" fill="var(--card)" stroke="var(--c1)" stroke-width="1.6" />
+              <rect x="20" y="16" width="6" height="56" rx="3" fill="var(--c1)" />
+              <text x="38" y="38" font-size="13" font-weight="600" fill="var(--fg)">双端服务与交互入口</text>
+              <text x="38" y="58" font-size="12" fill="var(--muted)">Python HTTP :8765 · React 浏览器实验台</text>
+            </g>
+            <g class="node-group" data-node="parity">
+              <rect class="node-box" x="394" y="16" width="352" height="56" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.6" />
+              <rect x="394" y="16" width="6" height="56" rx="3" fill="var(--c2)" />
+              <text x="412" y="38" font-size="13" font-weight="600" fill="var(--fg)">MNS 2.0 契约 &amp; Py ↔ TS 双端同构</text>
+              <text x="412" y="58" font-size="12" fill="var(--muted)">112维×53类 · 前向误差 &lt; 1e-12 · 100% 一致</text>
+            </g>
+            <g class="node-group" data-node="bundle">
+              <rect class="node-box" x="776" y="16" width="344" height="56" rx="10" fill="var(--card)" stroke="var(--ok)" stroke-width="1.6" />
+              <rect x="776" y="16" width="6" height="56" rx="3" fill="var(--ok)" />
+              <text x="794" y="38" font-size="13" font-weight="600" fill="var(--fg)">Ed25519 签名模型包 (Bundle v2)</text>
+              <text x="794" y="58" font-size="12" fill="var(--muted)">4 专家 + 校准态 + 字典 + EMA · 恢复 ~166ms</text>
+            </g>
+
+            <!-- Band 1 Nodes -->
+            <g class="node-group" data-node="step1">
+              <rect class="node-box" x="40" y="126" width="204" height="168" rx="10" fill="var(--card)" stroke="var(--c1)" stroke-width="1.6" />
+              <rect x="40" y="126" width="204" height="32" rx="10" fill="var(--c1)" fill-opacity="0.14" />
+              <text x="52" y="147" font-size="13" font-weight="600" fill="var(--fg)">Step 1 · 规范化与去噪</text>
+              <text x="52" y="176" font-size="12" fill="var(--muted)">• 全半角 &amp; 错字 1:1 修复</text>
+              <text x="52" y="196" font-size="12" fill="var(--muted)">• 英文全大小写恢复</text>
+              <text x="52" y="216" font-size="12" fill="var(--muted)">• 仅剥离纯备注（如丰巢）</text>
+              <text x="52" y="236" font-size="12" fill="var(--c1)">• 保留姓名/号码/* 脱敏</text>
+              <text x="52" y="256" font-size="12" fill="var(--muted)">• 剖析 ScriptProfile</text>
+              <text x="52" y="280" font-size="12" font-weight="600" fill="var(--fg)">出: coreText + 语种分布</text>
+            </g>
+
+            <g class="node-group" data-node="why_mns">
+              <rect class="node-box" x="40" y="314" width="204" height="110" rx="10" fill="var(--card)" stroke="var(--c2)" stroke-width="1.4" stroke-dasharray="4 3" />
+              <text x="52" y="336" font-size="13" font-weight="600" fill="var(--fg)">为什么用多专家？</text>
+              <text x="52" y="356" font-size="12" fill="var(--muted)">1. 语序/后缀隔离防互扰</text>
+              <text x="52" y="376" font-size="12" fill="var(--muted)">2. 单语只跑1个省算力</text>
+              <text x="52" y="396" font-size="12" fill="var(--muted)">3. 混写逐字融合 + 独立热更</text>
+              <text x="52" y="414" font-size="12" fill="var(--c2)">点击查看详细对比 →</text>
+            </g>
+
+            <g class="node-group" data-node="step2">
+              <rect class="node-box" x="276" y="120" width="356" height="304" rx="12" fill="var(--card)" stroke="var(--c2)" stroke-width="1.8" />
+              <rect x="276" y="120" width="356" height="30" rx="12" fill="var(--c2)" fill-opacity="0.14" />
+              <text x="290" y="140" font-size="13" font-weight="600" fill="var(--fg)">Step 2 · 稀疏多专家神经标注（核心角色）</text>
+            </g>
+
+            <g class="node-group" data-node="router">
+              <rect class="node-box" x="292" y="158" width="324" height="48" rx="8" fill="var(--bg)" stroke="var(--c2)" stroke-width="1.3" />
+              <text x="454" y="177" text-anchor="middle" font-size="12" font-weight="600" fill="var(--fg)">分词 (含 mask) → 每 Token 112 维特征 + 稀疏路由</text>
+              <text x="454" y="196" text-anchor="middle" font-size="12" fill="var(--muted)">纯单语激活 Top-1 (1个) · 混写激活 Top-2 (2个融合)</text>
+            </g>
+
+            <g class="node-group" data-node="exp_hans">
+              <rect class="node-box" x="292" y="224" width="154" height="52" rx="8" fill="var(--bg)" stroke="var(--c1)" stroke-width="1.4" />
+              <text x="369" y="245" text-anchor="middle" font-size="12" font-weight="600" fill="var(--fg)">expert_zh_hans</text>
+              <text x="369" y="264" text-anchor="middle" font-size="12" fill="var(--muted)">简体: 112维→53类概率</text>
+            </g>
+            <g class="node-group" data-node="exp_hant">
+              <rect class="node-box" x="462" y="224" width="154" height="52" rx="8" fill="var(--bg)" stroke="var(--c4)" stroke-width="1.4" />
+              <text x="539" y="245" text-anchor="middle" font-size="12" font-weight="600" fill="var(--fg)">expert_zh_hant</text>
+              <text x="539" y="264" text-anchor="middle" font-size="12" fill="var(--muted)">港澳台: 112维→53类概率</text>
+            </g>
+            <g class="node-group" data-node="exp_en">
+              <rect class="node-box" x="292" y="288" width="154" height="52" rx="8" fill="var(--bg)" stroke="var(--c3)" stroke-width="1.4" />
+              <text x="369" y="309" text-anchor="middle" font-size="12" font-weight="600" fill="var(--fg)">expert_en</text>
+              <text x="369" y="328" text-anchor="middle" font-size="12" fill="var(--muted)">英文: 112维→53类概率</text>
+            </g>
+            <g class="node-group" data-node="exp_mixed">
+              <rect class="node-box" x="462" y="288" width="154" height="52" rx="8" fill="var(--bg)" stroke="var(--c5)" stroke-width="1.4" />
+              <text x="539" y="309" text-anchor="middle" font-size="12" font-weight="600" fill="var(--fg)">expert_mixed</text>
+              <text x="539" y="328" text-anchor="middle" font-size="12" fill="var(--muted)">混写: 112维→53类概率</text>
+            </g>
+
+            <g class="node-group" data-node="viterbi">
+              <rect class="node-box" x="292" y="360" width="324" height="52" rx="8" fill="var(--c2)" fill-opacity="0.12" stroke="var(--c2)" stroke-width="1.4" />
+              <text x="454" y="381" text-anchor="middle" font-size="12" font-weight="600" fill="var(--fg)">逐 Token 概率加权融合 (N×53) + 约束 Viterbi</text>
+              <text x="454" y="400" text-anchor="middle" font-size="12" fill="var(--muted)">出: 100% 合法 BIOES 序列 &amp; 13 槽位初稿 Spans</text>
+            </g>
+
+            <g class="node-group" data-node="step3">
+              <rect class="node-box" x="666" y="126" width="214" height="186" rx="10" fill="var(--card)" stroke="var(--c3)" stroke-width="1.6" />
+              <rect x="666" y="126" width="214" height="32" rx="10" fill="var(--c3)" fill-opacity="0.14" />
+              <text x="678" y="147" font-size="13" font-weight="600" fill="var(--fg)">Step 3 · 校验、护栏与回溯</text>
+              <text x="678" y="176" font-size="12" fill="var(--muted)">• 省市区层级 &amp; 8国邮编核验</text>
+              <text x="678" y="196" font-size="12" fill="var(--muted)">• 县级市 / 园区残差纠错</text>
+              <text x="678" y="216" font-size="12" fill="var(--c1)">• 号码分机 &amp; 700/95013 护栏</text>
+              <text x="678" y="236" font-size="12" fill="var(--muted)">• 防 700号/姓氏地名误杀</text>
+              <text x="678" y="256" font-size="12" fill="var(--muted)">• 缺省省市自动推断补全</text>
+              <text x="678" y="278" font-size="12" fill="var(--warn)">• 冲突/低置信 → 步级回溯</text>
+              <text x="678" y="300" font-size="12" font-weight="600" fill="var(--fg)">出: 纠错后 13 槽位 + 校验报告</text>
+            </g>
+
+            <g class="node-group" data-node="gazetteer">
+              <rect class="node-box" x="666" y="338" width="214" height="86" rx="10" fill="var(--card)" stroke="var(--c3)" stroke-width="1.4" />
+              <text x="678" y="360" font-size="13" font-weight="600" fill="var(--fg)">共享区划与联系人字典</text>
+              <text x="678" y="380" font-size="12" fill="var(--muted)">address_gazetteer.json</text>
+              <text x="678" y="400" font-size="12" fill="var(--muted)">区划/邮编/双语路名/姓名池</text>
+            </g>
+
+            <g class="node-group" data-node="step4">
+              <rect class="node-box" x="914" y="126" width="186" height="186" rx="10" fill="var(--card)" stroke="var(--c4)" stroke-width="1.6" />
+              <rect x="914" y="126" width="186" height="32" rx="10" fill="var(--c4)" fill-opacity="0.14" />
+              <text x="926" y="147" font-size="13" font-weight="600" fill="var(--fg)">Step 4 · 标准化输出</text>
+              <text x="926" y="176" font-size="12" fill="var(--muted)">• 13 槽位无损高亮 Spans</text>
+              <text x="926" y="196" font-size="12" fill="var(--muted)">• 缩写归一 &amp; 省市补全</text>
+              <text x="926" y="216" font-size="12" fill="var(--c1)">• 分机统一 "-" &amp; 保留 "*"</text>
+              <text x="926" y="236" font-size="12" fill="var(--muted)">• 香港中英双语路名映射</text>
+              <text x="926" y="256" font-size="12" fill="var(--muted)">• 4 步可审计推理轨迹</text>
+              <text x="926" y="286" font-size="12" font-weight="600" fill="var(--ok)">出: 标准化 JSON</text>
+            </g>
+
+            <g class="node-group" data-node="ema">
+              <rect class="node-box" x="914" y="338" width="186" height="86" rx="10" fill="var(--card)" stroke="var(--warn)" stroke-width="1.5" />
+              <text x="926" y="360" font-size="13" font-weight="600" fill="var(--fg)">EMA 动态拓扑剪枝</text>
+              <text x="926" y="380" font-size="12" fill="var(--muted)">退化主专家自动降权剪边</text>
+              <text x="926" y="400" font-size="12" fill="var(--warn)">稳态回溯率 → 0.0%</text>
+            </g>
+
+            <!-- Band 2 Nodes -->
+            <g class="node-group" data-node="packet">
+              <rect class="node-box" x="40" y="528" width="200" height="156" rx="10" fill="var(--card)" stroke="var(--c5)" stroke-width="1.6" />
+              <rect x="40" y="528" width="200" height="30" rx="10" fill="var(--c5)" fill-opacity="0.14" />
+              <text x="52" y="548" font-size="13" font-weight="600" fill="var(--fg)">1. 持久化数据 &amp; 知识包</text>
+              <text x="52" y="576" font-size="12" fill="var(--c1)">• address_dataset/*.jsonl</text>
+              <text x="52" y="596" font-size="12" fill="var(--muted)">• subParts 支持一键重投影</text>
+              <text x="52" y="616" font-size="12" fill="var(--muted)">• Frozen KnowledgePacket</text>
+              <text x="52" y="636" font-size="12" fill="var(--muted)">• SHA-256 + Ed25519 签名</text>
+              <text x="52" y="660" font-size="12" fill="var(--fg)">含多跳 Provenance 溯源</text>
+            </g>
+
+            <g class="node-group" data-node="guard">
+              <rect class="node-box" x="268" y="528" width="200" height="156" rx="10" fill="var(--card)" stroke="var(--err)" stroke-width="1.6" />
+              <rect x="268" y="528" width="200" height="30" rx="10" fill="var(--err)" fill-opacity="0.14" />
+              <text x="280" y="548" font-size="13" font-weight="600" fill="var(--fg)">2. 双向安全验签拦截</text>
+              <text x="280" y="576" font-size="12" fill="var(--muted)">• TrustedKeyRegistry 验签</text>
+              <text x="280" y="596" font-size="12" fill="var(--muted)">• SHA-256 防篡改校验</text>
+              <text x="280" y="616" font-size="12" fill="var(--muted)">• 53类 BIOES 合法性校验</text>
+              <text x="280" y="636" font-size="12" fill="var(--muted)">• 幂等去重 &amp; 防环路</text>
+              <text x="280" y="660" font-size="12" fill="var(--err)">拦截未授权/冒充/篡改包</text>
+            </g>
+            <g class="node-group" data-node="guard">
+              <rect class="node-box" x="268" y="710" width="200" height="36" rx="8" fill="var(--err)" fill-opacity="0.12" stroke="var(--err)" stroke-width="1.2" />
+              <text x="368" y="732" text-anchor="middle" font-size="12" font-weight="600" fill="var(--err)">验签/格式失败 → 立即拒收</text>
+            </g>
+
+            <g class="node-group" data-node="cow">
+              <rect class="node-box" x="496" y="528" width="206" height="156" rx="10" fill="var(--card)" stroke="var(--c2)" stroke-width="1.6" />
+              <rect x="496" y="528" width="206" height="30" rx="10" fill="var(--c2)" fill-opacity="0.14" />
+              <text x="508" y="548" font-size="13" font-weight="600" fill="var(--fg)">3. CoW 副本隔离训练</text>
+              <text x="508" y="576" font-size="12" fill="var(--muted)">• clone() 沙箱零污染</text>
+              <text x="508" y="596" font-size="12" fill="var(--muted)">• LwF 功能 Replay 防遗忘</text>
+              <text x="508" y="616" font-size="12" fill="var(--muted)">• WiSE-FT 权重巩固融合</text>
+              <text x="508" y="636" font-size="12" fill="var(--muted)">• CoT 教师→轻量学生蒸馏</text>
+              <text x="508" y="660" font-size="12" fill="var(--fg)">单专家增量微调无需全训</text>
+            </g>
+
+            <g class="node-group" data-node="gate">
+              <rect class="node-box" x="730" y="528" width="180" height="156" rx="10" fill="var(--card)" stroke="var(--warn)" stroke-width="1.6" />
+              <rect x="730" y="528" width="180" height="30" rx="10" fill="var(--warn)" fill-opacity="0.14" />
+              <text x="742" y="548" font-size="13" font-weight="600" fill="var(--fg)">4. 独立留出集门禁</text>
+              <text x="742" y="576" font-size="12" fill="var(--muted)">• 城市/道路/姓名零泄漏</text>
+              <text x="742" y="596" font-size="12" fill="var(--muted)">• 新目标 F1 增益校验</text>
+              <text x="742" y="616" font-size="12" fill="var(--muted)">• 旧能力遗忘上限门控</text>
+              <text x="742" y="636" font-size="12" fill="var(--muted)">• 逐槽位截断退化拦截</text>
+              <text x="742" y="660" font-size="12" fill="var(--warn)">新旧双达标方可切换</text>
+            </g>
+            <g class="node-group" data-node="gate">
+              <rect class="node-box" x="580" y="710" width="330" height="36" rx="8" fill="var(--warn)" fill-opacity="0.14" stroke="var(--warn)" stroke-width="1.2" />
+              <text x="745" y="732" text-anchor="middle" font-size="12" font-weight="600" fill="var(--warn)">未达标/疑似投毒 → 丢弃副本回滚 (漂移 0.00e+00)</text>
+            </g>
+
+            <g class="node-group" data-node="commit">
+              <rect class="node-box" x="938" y="528" width="160" height="156" rx="10" fill="var(--card)" stroke="var(--ok)" stroke-width="1.6" />
+              <rect x="938" y="528" width="160" height="30" rx="10" fill="var(--ok)" fill-opacity="0.14" />
+              <text x="950" y="548" font-size="13" font-weight="600" fill="var(--fg)">5. 原子提交热更新</text>
+              <text x="950" y="576" font-size="12" fill="var(--muted)">• 原子替换活体专家</text>
+              <text x="950" y="596" font-size="12" fill="var(--muted)">• 递增模型版本号</text>
+              <text x="950" y="616" font-size="12" fill="var(--muted)">• 重签 Ed25519 v2</text>
+              <text x="950" y="636" font-size="12" fill="var(--muted)">• POST /hot_update</text>
+              <text x="950" y="660" font-size="12" fill="var(--ok)">无停机秒级生效</text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="legend">
+          <span class="legend-item"><span class="legend-line" style="background:var(--c1)"></span> 在线正向推理流</span>
+          <span class="legend-item"><span class="legend-line" style="background:var(--warn)"></span> 步级回溯 &amp; EMA 拓扑剪枝</span>
+          <span class="legend-item"><span class="legend-line" style="background:var(--err)"></span> 验签拒收 &amp; 零漂移回滚</span>
+          <span class="legend-item"><span class="legend-line" style="background:var(--ok)"></span> 原子热更新 &amp; Ed25519 重签</span>
+        </div>
+      </section>
+
+      <!-- Detail Inspector -->
+      <aside class="card">
+        <div class="inspector-head">
+          <div style="min-width:0;">
+            <span id="detail-tag" class="pill">核心问题解答</span>
+            <h2 id="detail-title" class="inspector-title">点击图中任意模块查看输入/输出</h2>
+          </div>
+          <button id="reset-btn" class="reset-btn" type="button">重置</button>
+        </div>
+
+        <p id="detail-summary" class="inspector-summary"></p>
+
+        <div class="detail-io">
+          <div class="detail-io-label" style="color:var(--c1)">输入 (Input)</div>
+          <div id="detail-input" class="detail-io-val"></div>
+        </div>
+        <div class="detail-io">
+          <div class="detail-io-label" style="color:var(--ok)">输出 (Output)</div>
+          <div id="detail-output" class="detail-io-val"></div>
+        </div>
+
+        <div class="section-kicker">内部工作机制</div>
+        <ul id="detail-bullets" class="detail-list"></ul>
+
+        <div class="section-kicker" style="padding-top:8px; border-top:1px solid var(--card-border);">对应源码模块</div>
+        <div id="detail-files" class="file-chips"></div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    const SCENARIOS = {
+      overview: {
+        badge: "MNS 2.0 双闭环",
+        why: "多专家 = Step 2 的「神经切词打标主力」，负责把原始地址切分成 13 类槽位概率",
+        ioIn: "张*明 138****5678-8821 广东省茂名市高州市金山街道金山开发区金辉路29号（放丰巢）",
+        ioExpIn: "去纯备注后切分为 Token（中文字 + 英文/数字/连续*脱敏块），每个 Token 提取 112 维数值向量（词哈希 + 前后2词窗口 + 手机/700/95013/姓氏/脱敏信号）。",
+        ioExpOut: "路由器按语种激活 1~2 个专长 MLP 专家；每个专家给每个 Token 输出 53 个 BIOES 标签的概率分布，融合后经 Viterbi 解码成合法 13 槽位初稿。",
+        ioFinal: "{ RECIPIENT:'张*明', MOBILE:'138****5678-8821', ADMIN1:'广东省', ADMIN2:'茂名市', ADMIN3:'高州市', TOWN:'金山街道', POI_NOISE:'金山开发区', ROAD:'金辉路', HOUSE_NO:'29号' }",
+        nodes: null,
+        edges: null,
+        flowEdges: ["edge-step1-step2", "edge-step2-step3", "edge-step3-step4", "edge-pkt-guard", "edge-guard-cow", "edge-cow-gate", "edge-gate-commit"]
+      },
+      mono: {
+        badge: "Top-1 稀疏路由 · 仅 1 个专家运行",
+        why: "纯简体输入 → 路由器只唤醒 expert_zh_hans，其余 3 个专家休眠（零干扰 + 低延迟）",
+        ioIn: "张*明 138****5678-8821 广东省茂名市高州市金山街道金山开发区金辉路29号（放丰巢）",
+        ioExpIn: "Step 1 仅剥离「（放丰巢）」，保留「张*明」与虚拟号；切为 30 个 Token（含 mask:'*' 与 '****'），提取 30 × 112 维特征矩阵。",
+        ioExpOut: "仅 expert_zh_hans 前向输出 30 × 53 概率矩阵 → Viterbi 解码出 B/I/E-RECIPIENT、B/I/E-MOBILE、ADMIN1..3、ROAD 等初稿 → Step 3 识别县级市(高州市)与开发区并护栏锁定虚拟分机。",
+        ioFinal: "{ RECIPIENT:'张*明', MOBILE:'138****5678-8821', ADMIN1:'广东省', ADMIN2:'茂名市', ADMIN3:'高州市', TOWN:'金山街道', ROAD:'金辉路', HOUSE_NO:'29号', POI_NOISE:'金山开发区; （放丰巢）' }",
+        nodes: ["entry", "parity", "bundle", "step1", "step2", "router", "exp_hans", "viterbi", "step3", "gazetteer", "step4"],
+        edges: ["edge-entry-step1", "edge-bundle-load", "edge-parity-step2", "edge-step1-step2", "edge-router-exp", "edge-exp-viterbi", "edge-step2-step3", "edge-step3-gaz", "edge-step3-step4"],
+        flowEdges: ["edge-entry-step1", "edge-step1-step2", "edge-router-exp", "edge-exp-viterbi", "edge-step2-step3", "edge-step3-gaz", "edge-step3-step4"]
+      },
+      mixed: {
+        badge: "Top-2 协同融合 · 逐 Token 加权",
+        why: "中英混写 → 同时激活 2 个专家：汉字 Token 偏重中文/混写专家，英文 Token 偏重英文专家",
+        ioIn: "HK 九龍 旺角區 Nathan Rd 688號 Flat 12A Attn: John S*** +852 9123 4567",
+        ioExpIn: "ScriptProfile 判为 mixed（中文与拉丁混合）；分词为 ['HK','九','龍',...,'Nathan','Rd','688','號','Flat','12A',...,'S','***',...]，生成 N × 112 维特征。",
+        ioExpOut: "路由激活 Top-2（如 expert_mixed + expert_zh_hant / expert_en），各自输出 N × 53 概率矩阵 → 按 token_alpha 逐字加权融合 → Viterbi 解码 → Step 3 护栏保留 +852 手机，Step 4 附香港双语路名(彌敦道)。",
+        ioFinal: "{ COUNTRY:'HK', ADMIN2:'九龍', ADMIN3:'旺角區', ROAD:'Nathan Rd' (alt:'彌敦道'), HOUSE_NO:'688號', UNIT:'Flat 12A', RECIPIENT:'John S***', MOBILE:'+852 9123 4567' }",
+        nodes: ["entry", "parity", "bundle", "step1", "step2", "router", "exp_hant", "exp_en", "exp_mixed", "viterbi", "step3", "gazetteer", "step4"],
+        edges: ["edge-entry-step1", "edge-bundle-load", "edge-parity-step2", "edge-step1-step2", "edge-router-exp", "edge-exp-viterbi", "edge-step2-step3", "edge-step3-gaz", "edge-step3-step4"],
+        flowEdges: ["edge-entry-step1", "edge-step1-step2", "edge-router-exp", "edge-exp-viterbi", "edge-step2-step3", "edge-step3-gaz", "edge-step3-step4"]
+      },
+      backtrack: {
+        badge: "步级回溯 + EMA 自动剪枝",
+        why: "如果某个灰度/退化专家乱标，Step 3 校验会抓出冲突并回溯换健康专家，EMA 自动把坏专家剪掉",
+        ioIn: "700123456789012 深圳市南山区粤海街道高新南一道9号（假设主专家灰度异常）",
+        ioExpIn: "Step 2 路由首次命中异常主专家，输入 N × 112 维特征矩阵。",
+        ioExpOut: "异常初稿触发低置信度或省市区层级冲突 → Step 3 触发步级回溯，屏蔽故障专家重调健康备选专家 → 失败记录写入 EMA 拓扑降权，连续失败后该边永久剪枝（稳态回溯率 0.0%）。",
+        ioFinal: "健康专家重算 + 700 隐私号护栏输出 { MOBILE:'700123456789012', ADMIN1:'广东省'(补全), ADMIN2:'深圳市', ADMIN3:'南山区', ... } + trace.backtrackCount = 1",
+        nodes: ["step1", "step2", "router", "exp_hans", "exp_hant", "viterbi", "step3", "gazetteer", "step4", "ema"],
+        edges: ["edge-step1-step2", "edge-router-exp", "edge-exp-viterbi", "edge-step2-step3", "edge-step3-backtrack", "edge-step3-gaz", "edge-step3-ema", "edge-ema-router", "edge-step3-step4"],
+        flowEdges: ["edge-step2-step3", "edge-step3-backtrack", "edge-step3-ema", "edge-ema-router"]
+      },
+      transfer: {
+        badge: "离线/在线持续进化闭环",
+        why: "只需针对出问题的 1 个专家在 clone() 副本上增量微调，不用全量重训，验签+留出集门禁防投毒与遗忘",
+        ioIn: "新坏例追加至 data/address_dataset/custom_train.jsonl，或教师打包 Frozen KnowledgePacket（带 SHA-256 + Ed25519）",
+        ioExpIn: "接收端先过 7 项验签与 53 类 BIOES 合法性检查，再把新样本 + 旧任务 Replay 样本送入目标专家的 clone() 副本。",
+        ioExpOut: "副本经 LwF Replay + WiSE-FT 微调（或 CoT 教师→轻量边缘学生蒸馏）→ 在独立零泄漏 holdout 集评估新旧任务 F1 与逐槽位退化。",
+        ioFinal: "达标 → POST /hot_update 原子切换活体专家并重签 Bundle v2；未达标/疑似投毒 → 丢弃副本零漂移回滚（漂移 0.00e+00）",
+        nodes: ["step4", "packet", "guard", "cow", "gate", "commit", "bundle", "parity"],
+        edges: ["edge-cot-to-packet", "edge-pkt-guard", "edge-guard-cow", "edge-guard-reject", "edge-cow-gate", "edge-gate-rollback", "edge-gate-commit", "edge-commit-bundle", "edge-bundle-load"],
+        flowEdges: ["edge-cot-to-packet", "edge-pkt-guard", "edge-guard-cow", "edge-cow-gate", "edge-gate-commit", "edge-commit-bundle"]
+      }
+    };
+
+    const NODE_DETAILS = {
+      why_mns: {
+        tag: "核心问题解答",
+        title: "多专家在系统里到底起什么作用？",
+        summary: "4 个专长专家（expert_zh_hans / expert_zh_hant / expert_en / expert_mixed）在 Step 2 担任「逐词元序列标注器」，把一段非结构化地址+联系人文本，变成每个字/词属于 13 类槽位中哪一类的概率分布。",
+        input: "同一条地址的 Token 序列，每个 Token 转换为 112 维数值特征向量（共 N × 112）。",
+        output: "每个被激活的专家各自输出 N × 53 概率矩阵（对应 13 槽位 × BIOES + O 共 53 类），融合后经 Viterbi 解码成 13 槽位初稿。",
+        bullets: [
+          "避免跨语种互扰：中文从大到小（省→市→路→号），英文从小到大（Suite→Road→City→State→ZIP），台湾有段/巷/弄、香港有邨/苑。拆成参数隔离的 4 个专家，不会互相抢占容量。",
+          "省算力低延迟：日常 90% 是单语地址，Top-1 路由只激活 1 个轻量 CPU MLP（~2 万参数），其余 3 个不运行，CPU 端到端仅 ~0.8–3 ms。",
+          "混写协同提精度：遇到香港中英双语等混写地址，Top-2 同时唤醒 2 个专家并按每个 Token 自身是中文还是英文动态加权融合（混写增益 +19.89 pp）。",
+          "支持单专家独立升级与容错：简体出现新园区/新虚拟号格式时，只需在副本上微调并热更新 expert_zh_hans，绝对不影响英文和繁体专家；某专家故障还能自动回溯剪枝。"
+        ],
+        files: ["mns_py/address_ensemble.py", "mns_py/address_tagger.py", "src/mns/addressEnsemble.ts"]
+      },
+      entry: {
+        tag: "部署与接入层",
+        title: "双端服务与交互入口",
+        summary: "提供 Python HTTP/JSON 服务与浏览器本地实验台两种使用方式，底层逻辑与签名模型包完全一致。",
+        input: "单条或批量原始地址字符串（含简/繁/英/混写、收件人、虚拟号/700/95013、固话、脱敏 *）及可选路由策略 strategy。",
+        output: "UTF-8 JSON（13 槽位 spans、fields、standardizedFields、层级校验与 4 步推理轨迹）或界面彩色高亮视图。",
+        bullets: [
+          "Python 服务默认监听 http://127.0.0.1:8765，支持 /health、/bundle/status、/parse、/parse_batch、/hot_update。",
+          "React 实验台默认监听 http://localhost:3000，在浏览器内纯本地加载并验签 mns_address_bundle_v2.json。"
+        ],
+        files: ["mns_py/address_server.py", "src/components/AddressParserView.tsx"]
+      },
+      parity: {
+        tag: "MNS 2.0 统一契约",
+        title: "mns.address_bioes.v2 & 双端同构内核",
+        summary: "强制所有专家遵守同一份 13 槽位、53 类 BIOES 标签、112 维确定性特征的接口契约，并确保 Python 与 TypeScript 计算结果位级一致。",
+        input: "注册的专家模型与签名权重快照。",
+        output: "契约校验结果（AddressContractCheck）与误差 < 1e-12 的双端一致预测。",
+        bullets: [
+          "13 槽位：COUNTRY, ADMIN1..3, TOWN, ROAD, HOUSE_NO, UNIT, POSTCODE, POI_NOISE + 新增 RECIPIENT, MOBILE, LANDLINE。",
+          "自动化测试：Python pytest 51/51 + TypeScript 29/29 全部通过。"
+        ],
+        files: ["mns_py/address_schema.py", "src/mns/addressSchema.ts", "mns_py/test_cross_impl.py"]
+      },
+      bundle: {
+        tag: "M6 / M7 持久化资产",
+        title: "Ed25519 签名模型包 (Bundle v2)",
+        summary: "将 4 个专家权重、校准温度/损失矩阵、字典 SHA-256、EMA 拓扑与受信公钥打包为单一签名文件 public/assets/mns_address_bundle_v2.json。",
+        input: "训练校准好的 4 专家引擎、字典、EMA 状态与协调器 Ed25519 私钥。",
+        output: "防篡改的签名 JSON 资产；冷启动加载自动验签，约 166 ms 完成全系统恢复。",
+        bullets: [
+          "改动任意 1 个浮点权重或字典内容都会导致 SHA-256 与 Ed25519 验签失败拦截。",
+          "支持 --dataset-dir data/address_dataset --export-only 一键合入 custom_train.jsonl 重训重签。"
+        ],
+        files: ["mns_py/address_bundle.py", "src/mns/addressBundle.ts", "public/assets/mns_address_bundle_v2.json"]
+      },
+      step1: {
+        tag: "M4 / M7 · CoT Step 1",
+        title: "Step 1 · 规范化与去噪",
+        summary: "做严格 1:1 等长字符清洗，确保下游切出的每个 Span 都能无损对齐回原始字符下标。M7 升级后不再剥离联系人与电话，只剥离纯快递备注。",
+        input: "原始脏文本 rawText（可能含全角字符、错字、全大写英文、快递括号备注、收件人、脱敏 * 与各类电话）。",
+        output: "等长规范文本 normalizedText、去纯备注后的 coreText、尾部备注区间及语种画像 ScriptProfile。",
+        bullets: [
+          "错字 1:1 规范化：街到→街道、大到→大道、3冻→3栋、18豪→18号。",
+          "纯备注剥离：仅剥离「（放丰巢快递柜）」「备注:...」，保留姓名与所有号码送入神经网络。"
+        ],
+        files: ["mns_py/address_cot.py", "src/mns/addressCot.ts"]
+      },
+      step2: {
+        tag: "多专家协作核心区",
+        title: "Step 2 · 稀疏多专家神经序列标注",
+        summary: "整个系统里「多神经网络协作」真正发生的地方：将清洗后的核心文本转成 112 维逐字特征，由路由器决定唤醒 1 个还是 2 个专长 MLP 专家，融合它们的 53 类概率输出后经 Viterbi 解码。",
+        input: "Step 1 输出的 coreText 与 ScriptProfile，以及推理策略（默认 top2_gating）。",
+        output: "AddressJointPrediction：选中专家列表、各专家权重、100% 合法的 BIOES 标签序列、13 槽位初稿 Spans 与平均置信度。",
+        bullets: [
+          "先经多语 Tokenizer 切分为 Token（中文字级 + 英文/数字/连续*脱敏块词元级）。",
+          "对每个 Token 构造 112 维特征（72 维 FNV-1a 哈希与窗口上下文 + 24 维地址结构/关键词 + 16 维 M7 脱敏/姓氏/手机/700/95013/固话特征）。",
+          "单语走 Top-1（1 次调用），混写走 Top-2 逐字融合 + Viterbi 解码。"
+        ],
+        files: ["mns_py/address_ensemble.py", "mns_py/address_tagger.py", "src/mns/addressEnsemble.ts"]
+      },
+      router: {
+        tag: "MNS 0.5 稀疏路由器",
+        title: "112 维特征提取 + 稀疏门控路由",
+        summary: "根据独立 calibration 集上测得的各专家分语种交叉熵损失矩阵与温度 T，决定当前输入应该派给哪 1~2 个专家处理。",
+        input: "coreText + ScriptProfile + 校准状态（script_losses, gating_temperature, token_alpha, sparse_top1_threshold=0.85）。",
+        output: "每个 Token 的 112 维特征向量矩阵（N × 112）、被激活的专家 ID 列表及其融合权重。",
+        bullets: [
+          "当输入是纯单语且第一名专家权重 ≥ 0.85 时，top2_gating 自动只调用 1 个专家（Top-1 稀疏激活）。",
+          "当输入是混写（mixed）时，激活 Top-2 专家，并在逐 Token 融合阶段按中/英文 Token 类型微调双方权重（token_alpha）。"
+        ],
+        files: ["mns_py/address_ensemble.py", "mns_py/address_tagger.py"]
+      },
+      exp_hans: {
+        tag: "专长专家 #1",
+        title: "expert_zh_hans（简体中文专家）",
+        summary: "独立参数的轻量 CPU MLP，专精大陆简体省市区街道道路门牌、简体姓名、大陆手机号/虚拟分机/700/95013/区号固话及脱敏样式。",
+        input: "长度 N 的 Token 序列对应的 N × 112 维特征矩阵。",
+        output: "N × 53 维 Softmax 概率矩阵（每个 Token 属于 53 个 BIOES 标签的概率）。",
+        bullets: [
+          "权重与其他 3 个专家完全物理隔离，单语简体场景下免受英文倒序和港澳台语法的干扰。",
+          "出现大陆新园区或新虚拟号句式时，可单独微调并热更新本专家。"
+        ],
+        files: ["mns_py/address_tagger.py", "src/mns/addressTagger.ts"]
+      },
+      exp_hant: {
+        tag: "专长专家 #2",
+        title: "expert_zh_hant（繁体 / 港澳台专家）",
+        summary: "独立参数的轻量 CPU MLP，专精台湾（段/巷/弄/號/樓/09xx）、香港（屋邨/苑/座/+852）与澳门（堂區/+853）地址与联系人格式。",
+        input: "N × 112 维 Token 特征矩阵。",
+        output: "N × 53 维 Softmax 概率矩阵。",
+        bullets: [
+          "避免台湾「臺北市=ADMIN2」与大陆县级市规律互相冲突。",
+          "在 M5 实验中可接收简体专家受控知识迁移，同时由 Replay 保护港澳台特有层级。"
+        ],
+        files: ["mns_py/address_tagger.py", "mns_py/address_lifecycle.py"]
+      },
+      exp_en: {
+        tag: "专长专家 #3",
+        title: "expert_en（英文地址专家）",
+        summary: "独立参数的轻量 CPU MLP，专精倒序结构的英/美/加/澳地址（Suite/House No → Road → City → State → ZIP/Postcode → Country）、英文收件人与海外电话。",
+        input: "N × 112 维 Token 特征矩阵。",
+        output: "N × 53 维 Softmax 概率矩阵。",
+        bullets: [
+          "专门适配缺逗号、大小写混杂、美式 ZIP+4、英式字母邮编以及 (415) ***-0192 等海外号码（默认归入 LANDLINE）。"
+        ],
+        files: ["mns_py/address_tagger.py", "src/mns/addressTagger.ts"]
+      },
+      exp_mixed: {
+        tag: "专长专家 #4",
+        title: "expert_mixed（跨境混写桥接专家）",
+        summary: "独立参数的轻量 CPU MLP，专门在「香港双语 / 内地涉外写字楼 / 繁简混写 / 中英混写联系人」等高难度交界处充当桥梁。",
+        input: "N × 112 维 Token 特征矩阵。",
+        output: "N × 53 维 Softmax 概率矩阵。",
+        bullets: [
+          "在 Top-2 模式下与单语专家进行逐 Token 概率融合，大幅提高中英文切换边界处的切分准确率。"
+        ],
+        files: ["mns_py/address_ensemble.py", "mns_py/address_dataset.py"]
+      },
+      viterbi: {
+        tag: "概率融合与解码",
+        title: "逐 Token 概率融合 + 约束 Viterbi 解码器",
+        summary: "将多专家输出的概率矩阵合并为单一最优且 100% 合法的 BIOES 标注序列。",
+        input: "1~2 个专家输出的 N × 53 概率矩阵及逐 Token 融合权重。",
+        output: "100% 合法的 BIOES 标签列表（长度 N）及合并后的 13 槽位初稿 AddressSpan 列表。",
+        bullets: [
+          "硬约束转移矩阵杜绝所有非法 BIOES 跳变（如 O→I-MOBILE、B-ROAD→E-UNIT）。",
+          "无损保留每个 Span 的原始字符 [start, end) 偏移。"
+        ],
+        files: ["mns_py/address_tagger.py", "src/mns/addressTagger.ts"]
+      },
+      step3: {
+        tag: "M4 / M7 · CoT Step 3",
+        title: "Step 3 · 层级校验、号码护栏与步级回溯",
+        summary: "将神经初稿与确定性符号知识库/边界护栏结合：修补神经网络在全局位置上下文上的残差错误，并在主专家异常时自动回溯重算。",
+        input: "Step 2 产出的 13 槽位初稿 Spans、置信度与共享 Gazetteer 字典。",
+        output: "纠错后的 13 槽位 Spans、缺省省市推断 inferredFields、HierarchyVerificationResult 与回溯记录。",
+        bullets: [
+          "行政区划与 8 国邮编校验：修正连续双「市」县级市、街道后开发区/园区、港澳台合并区划拆分，自动补全缺省上级省市。",
+          "M7 号码与姓名护栏：防止虚拟号/固话分机被截断；防止 700号/700室/95013号/邮编被误判为电话；防止含姓氏地名（如林和街道）被误判为收件人。",
+          "步级回溯：主专家低置信或持续层级冲突时，自动屏蔽故障专家并回溯 Step 2 切换健康备选专家。"
+        ],
+        files: ["mns_py/address_cot.py", "src/mns/addressCot.ts"]
+      },
+      gazetteer: {
+        tag: "M2 / M7 共享知识底座",
+        title: "共享行政区划与联系人字典",
+        summary: "Python 与 TypeScript 共享的单一 JSON 事实源，驱动 Step 3 校验补全、Step 4 双语路名映射以及零泄漏数据集构建。",
+        input: "Step 3 提议的省/市/区/邮编/路名查询请求。",
+        output: "层级归属校验结果、上级省市推断、缩写标准名与香港双语路名对照。",
+        bullets: [
+          "覆盖中国大陆、港澳台、美/英/加/澳区划、8 国邮编、11 组香港双语街名与 M7 零泄漏姓名池。",
+          "字典 SHA-256 锁定在 Ed25519 Bundle v2 中，防止运行时漂移。"
+        ],
+        files: ["data/address_gazetteer.json", "mns_py/address_gazetteer.py", "src/mns/addressGazetteer.ts"]
+      },
+      step4: {
+        tag: "M4 / M7 · CoT Step 4",
+        title: "Step 4 · 跨语种标准化输出",
+        summary: "将 13 槽位识别结果与审计信息整理为面向业务系统的统一结构化输出。",
+        input: "Step 3 校验纠错后的 Spans、缺省补全字段与各步执行指标。",
+        output: "AddressCotResult：spans（原始下标高亮）、fields、standardizedFields（13 槽位规整值）、bilingualRoadAlt 与 4 步 AddressReasoningTrace。",
+        bullets: [
+          "M7 规范化：虚拟号/固话分机连接符统一为 '-'（如 转/分机/# → -）、去多余空格、原样保留脱敏星号 '*'。",
+          "完整推理轨迹可用于审计排错，也可直接导出为 CoT 蒸馏包喂给轻量边缘学生。"
+        ],
+        files: ["mns_py/address_cot.py", "src/mns/addressCot.ts"]
+      },
+      ema: {
+        tag: "MNS 0.4 / M5 动态治理",
+        title: "EMA 动态拓扑边权与自动剪枝",
+        summary: "监控每个专家在线上的实际回溯与冲突表现，自动淘汰退化或异常的灰度专家边。",
+        input: "Step 3 输出的每次解析成败、层级冲突与回溯事件。",
+        output: "实时更新的路由边权（AddressEdgeState）与自动剪枝后的活跃专家白名单。",
+        bullets: [
+          "故障灰度边连续失败后权值指数衰减至阈值以下并自动置灰，后续请求直达健康专家。",
+          "实测探测期回溯率 18.8% → 稳态期 0.0%。"
+        ],
+        files: ["mns_py/address_lifecycle.py", "src/mns/addressLifecycle.ts"]
+      },
+      packet: {
+        tag: "M7 数据集 + M6 知识包",
+        title: "1. 持久化 JSONL 数据集 & 不可变知识包",
+        summary: "一方面把可演进的 v2 训练集持久化落盘（便于人工追加坏例或未来细拆楼层/房间一键重投影），另一方面用冻结签名 KnowledgePacket 封装跨专家迁移与蒸馏知识。",
+        input: "落盘 JSONL（train=910 / cal=168 / holdout=224 + custom_train.jsonl）或教师专家/CoT 链生成的伪标签。",
+        output: "带 SHA-256 摘要、RFC 8032 Ed25519 签名与多跳 Provenance 链的只读 KnowledgePacket。",
+        bullets: [
+          "每条 JSONL 额外记录 subParts（building/unitNo/floor/room/mobileType/mobileExt/maskedFields），未来拆细槽位零重复标注。",
+          "manifest.json 记录三层零泄漏审计与全文件 SHA-256。"
+        ],
+        files: ["data/address_dataset/manifest.json", "mns_py/address_dataset.py", "mns_py/types.py", "mns_py/ed25519_auth.py"]
+      },
+      guard: {
+        tag: "M5 / M6 安全防线",
+        title: "2. 双向安全验签与 7 项准入拦截",
+        summary: "训练前第一道防火墙：严格区分内容防篡改（SHA-256）与发送者身份认证（Ed25519），把伪造、篡改和非法标签包挡在训练之前。",
+        input: "入站 KnowledgePacket 与 PacketSignatureEnvelope。",
+        output: "通过准入进入沙箱，或立即拒收并返回跨端一致的 RejectionCode（UNSIGNED_PACKET / UNTRUSTED_SENDER / INVALID_SIGNATURE / ILLEGAL_BIOES 等）。",
+        bullets: [
+          "校验发送者是否在 TrustedKeyRegistry 白名单中并验证 Ed25519 签名。",
+          "校验 53 类 BIOES 转移 100% 合法、幂等防重放、防多跳环路。"
+        ],
+        files: ["mns_py/address_lifecycle.py", "mns_py/ed25519_auth.py", "src/mns/addressLifecycle.ts"]
+      },
+      cow: {
+        tag: "MNS 0.6 / M5 持续学习",
+        title: "3. Copy-on-Write 副本隔离训练与蒸馏",
+        summary: "永远不直接修改正在提供服务的活体权重，而是在 clone() 副本上结合防遗忘策略微调目标专家或蒸馏边缘学生。",
+        input: "通过准入的知识包 + 旧任务 Replay 样本 + 目标专家 clone() 副本。",
+        output: "候选新版本专家副本（活体模型在此期间零变更、无锁服务）。",
+        bullets: [
+          "LwF 功能 Replay + WiSE-FT 权重巩固，大幅抑制跨语迁移和增量学习中的灾难性遗忘。",
+          "支持将 4 步 CoT 教师链轨迹蒸馏给单次前向的轻量边缘学生（hidden=40）。"
+        ],
+        files: ["mns_py/address_lifecycle.py", "src/mns/addressLifecycle.ts"]
+      },
+      gate: {
+        tag: "MNS 0.6 / M5 事务门禁",
+        title: "4. 独立留出集门禁与零漂移回滚",
+        summary: "训练后第二道防火墙：在三层零泄漏独立 holdout 集上验证候选副本，拦截标签翻转或隐蔽槽位截断投毒。",
+        input: "候选副本专家 vs 原活体专家在独立 holdout 集上的评估指标。",
+        output: "ACCEPTED（放行原子提交）或 ROLLED_BACK（直接丢弃副本，活体参数漂移 0.00e+00）。",
+        bullets: [
+          "必须同时满足：目标任务 F1 增益达标、旧专长遗忘未超阈值、且无单槽位崩塌退化。",
+          "4 类对抗投毒包实测 100% 拦截或回滚。"
+        ],
+        files: ["mns_py/address_lifecycle.py", "mns_py/test_address_m5.py"]
+      },
+      commit: {
+        tag: "M6 / M7 原子热更新",
+        title: "5. 原子提交与无停机热更新",
+        summary: "将验收通过的单专家副本原子切换上线，并自动重签持久化 Bundle v2。",
+        input: "通过门禁的新专家快照（可经 POST /hot_update 推送）。",
+        output: "内存引擎零停机切换、版本号递增、Ed25519 重新签名并写回 mns_address_bundle_v2.json。",
+        bullets: [
+          "只需更新 1 个目标专家，其余 3 个专家无需重启或重训。"
+        ],
+        files: ["mns_py/address_bundle.py", "mns_py/address_server.py"]
+      }
+    };
+
+    const scenarioBtns = document.querySelectorAll(".scenario-btn");
+    const nodeGroups = document.querySelectorAll(".node-group");
+    const edgePaths = document.querySelectorAll(".edge-path");
+
+    function renderDetail(key) {
+      const info = NODE_DETAILS[key] || NODE_DETAILS.why_mns;
+      document.getElementById("detail-tag").textContent = info.tag;
+      document.getElementById("detail-title").textContent = info.title;
+      document.getElementById("detail-summary").textContent = info.summary;
+      document.getElementById("detail-input").textContent = info.input;
+      document.getElementById("detail-output").textContent = info.output;
+      document.getElementById("detail-bullets").innerHTML = info.bullets.map(b => `<li>${b}</li>`).join("");
+      document.getElementById("detail-files").innerHTML = info.files.map(f => `<span class="file-chip">${f}</span>`).join("");
+    }
+
+    function applyScenario(name) {
+      const sc = SCENARIOS[name];
+      document.getElementById("io-badge").textContent = sc.badge;
+      document.getElementById("io-why").textContent = sc.why;
+      document.getElementById("io-in").textContent = sc.ioIn;
+      document.getElementById("io-exp-in").textContent = sc.ioExpIn;
+      document.getElementById("io-exp-out").textContent = sc.ioExpOut;
+      document.getElementById("io-final").textContent = sc.ioFinal;
+
+      scenarioBtns.forEach(btn => btn.classList.toggle("active", btn.dataset.scenario === name));
+      nodeGroups.forEach(g => g.classList.toggle("dimmed", !(!sc.nodes || sc.nodes.includes(g.dataset.node))));
+      edgePaths.forEach(p => {
+        p.classList.toggle("edge-dimmed", !(!sc.edges || sc.edges.includes(p.id)));
+        p.classList.toggle("flow-active", sc.flowEdges.includes(p.id));
+      });
+
+      if (name === "overview") renderDetail("why_mns");
+      else if (name === "mono") renderDetail("exp_hans");
+      else if (name === "mixed") renderDetail("step2");
+      else if (name === "backtrack") renderDetail("ema");
+      else if (name === "transfer") renderDetail("packet");
+    }
+
+    scenarioBtns.forEach(btn => btn.addEventListener("click", () => applyScenario(btn.dataset.scenario)));
+
+    nodeGroups.forEach(g => {
+      g.addEventListener("click", () => {
+        const nid = g.dataset.node;
+        renderDetail(nid);
+        nodeGroups.forEach(other => {
+          const box = other.querySelector(".node-box");
+          if (box) box.setAttribute("stroke-width", other.dataset.node === nid ? "2.8" : "1.5");
+        });
+      });
+    });
+
+    document.getElementById("reset-btn").addEventListener("click", () => {
+      nodeGroups.forEach(other => {
+        const box = other.querySelector(".node-box");
+        if (box) box.setAttribute("stroke-width", "1.6");
+      });
+      applyScenario("overview");
+    });
+
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      const root = document.documentElement;
+      const isDark = root.dataset.theme === "dark" || (!root.dataset.theme && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      root.dataset.theme = isDark ? "light" : "dark";
+    });
+
+    applyScenario("overview");
+  </script>
+</body>
+</html>

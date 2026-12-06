@@ -8,7 +8,10 @@ export type AddressSlot =
   | 'HOUSE_NO'
   | 'UNIT'
   | 'POSTCODE'
-  | 'POI_NOISE';
+  | 'POI_NOISE'
+  | 'RECIPIENT'
+  | 'MOBILE'
+  | 'LANDLINE';
 
 export type ScriptLabel = 'zh_hans' | 'zh_hant' | 'en' | 'mixed';
 
@@ -23,6 +26,9 @@ export const ADDRESS_SLOTS: readonly AddressSlot[] = [
   'UNIT',
   'POSTCODE',
   'POI_NOISE',
+  'RECIPIENT',
+  'MOBILE',
+  'LANDLINE',
 ];
 
 function buildBioesTags(): readonly string[] {
@@ -59,7 +65,7 @@ export interface AddressContract {
 }
 
 export const DEFAULT_ADDRESS_CONTRACT: AddressContract = Object.freeze({
-  contractId: 'mns.address_bioes.v1',
+  contractId: 'mns.address_bioes.v2',
   slots: ADDRESS_SLOTS,
   bioesTags: BIOES_TAGS,
   numClasses: BIOES_TAGS.length,
@@ -70,7 +76,7 @@ export interface AddressToken {
   readonly text: string;
   readonly start: number;
   readonly end: number;
-  readonly kind: 'cjk' | 'alpha' | 'digit' | 'punct';
+  readonly kind: 'cjk' | 'alpha' | 'digit' | 'mask' | 'punct';
 }
 
 export interface AddressSpan {
@@ -198,6 +204,15 @@ export function tokenizeAddress(text: string): AddressToken[] {
         j += 1;
       }
       tokens.push({ text: text.slice(i, j), start: i, end: j, kind: 'digit' });
+      i = j;
+      continue;
+    }
+    if (ch === '*' || ch === '＊') {
+      let j = i + 1;
+      while (j < n && (text[j] === '*' || text[j] === '＊')) {
+        j += 1;
+      }
+      tokens.push({ text: text.slice(i, j), start: i, end: j, kind: 'mask' });
       i = j;
       continue;
     }

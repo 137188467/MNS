@@ -15,6 +15,9 @@ AddressSlot = Literal[
     "UNIT",
     "POSTCODE",
     "POI_NOISE",
+    "RECIPIENT",
+    "MOBILE",
+    "LANDLINE",
 ]
 
 ScriptLabel = Literal["zh_hans", "zh_hant", "en", "mixed"]
@@ -30,6 +33,9 @@ ADDRESS_SLOTS: Tuple[AddressSlot, ...] = (
     "UNIT",
     "POSTCODE",
     "POI_NOISE",
+    "RECIPIENT",
+    "MOBILE",
+    "LANDLINE",
 )
 
 
@@ -58,7 +64,7 @@ TRAD_MARKER_CHARS = frozenset(
 
 @dataclass(frozen=True)
 class AddressContract:
-    contract_id: str = "mns.address_bioes.v1"
+    contract_id: str = "mns.address_bioes.v2"
     slots: Tuple[AddressSlot, ...] = ADDRESS_SLOTS
     bioes_tags: Tuple[str, ...] = BIOES_TAGS
     num_classes: int = len(BIOES_TAGS)
@@ -73,7 +79,7 @@ class AddressToken:
     text: str
     start: int
     end: int
-    kind: Literal["cjk", "alpha", "digit", "punct"]
+    kind: Literal["cjk", "alpha", "digit", "mask", "punct"]
 
 
 @dataclass(frozen=True)
@@ -210,6 +216,13 @@ def tokenize_address(text: str) -> List[AddressToken]:
             while j < n and ("0" <= text[j] <= "9"):
                 j += 1
             tokens.append(AddressToken(text=text[i:j], start=i, end=j, kind="digit"))
+            i = j
+            continue
+        if ch in ("*", "＊"):
+            j = i + 1
+            while j < n and text[j] in ("*", "＊"):
+                j += 1
+            tokens.append(AddressToken(text=text[i:j], start=i, end=j, kind="mask"))
             i = j
             continue
         tokens.append(AddressToken(text=ch, start=i, end=i + 1, kind="punct"))

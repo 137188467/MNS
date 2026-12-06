@@ -24,7 +24,7 @@ import {
   SequenceKnowledgeSample,
 } from './types';
 
-export const ADDRESS_FEATURE_DIM = 96;
+export const ADDRESS_FEATURE_DIM = 112;
 
 const SIMP_MARKERS = new Set(
   '国省区县镇乡号楼栋门东广湾龙园华邮汇岛卫厅凤阳宝兴双总机场关边馆桥铁站条业厦联达荣丰庆丽莲兰环观涌'.split(
@@ -45,7 +45,17 @@ const KW_TOWN = new Set(['街', '道', '镇', '鎮', '乡', '鄉', '里', '村',
 const KW_ROAD = new Set(['路', '街', '道', '段', 'st', 'ave', 'rd', 'blvd', 'dr', 'ln', 'way', 'pl', 'street', 'avenue', 'road', 'boulevard', 'drive', 'parkway']);
 const KW_HOUSE = new Set(['号', '號', '弄', '巷', 'no', '#']);
 const KW_UNIT = new Set(['栋', '棟', '幢', '座', '单', '單', '元', '楼', '樓', '层', '層', '室', '房', '户', '戶', '邨', '苑', 'apt', 'suite', 'ste', 'unit', 'flat', 'fl', 'rm', 'bldg', 'tower', 'block']);
-const KW_NOISE = new Set(['收', '转', '轉', '电', '電', '话', '話', '手', '机', '機', 'tel', 'phone', 'attn', 'mr', 'ms', 'mrs', '备', '備', '注', '註']);
+const KW_NOISE = new Set(['备', '備', '注', '註', '丰', '巢', '快', '递', '遞', '柜', '櫃', '工', '作', '日', '送', '达', '達', '放', '近', '致']);
+const KW_RECIPIENT_TITLE = new Set(['先', '生', '女', '士', '小', '姐', '总', '總', '老', '师', '師', '收', '转', '轉', '交', 'mr', 'ms', 'mrs', 'miss', 'dr', 'attn']);
+const KW_PHONE_CUE = new Set(['手', '机', '機', '电', '電', '话', '話', '固', '座', '分', '转', '轉', 'tel', 'phone', 'mob', 'mobile', 'cell', 'ext', 'call']);
+const KW_SURNAME = new Set(
+  '王李张刘陈杨黄赵周吴徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦傅方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤張劉陳楊黃趙吳馬許韓鄧謝蘇呂蔣葉盧鍾陸譚賈韋賴歐陽'.split(
+    ''
+  )
+);
+const PHONE_SEP_TOKENS = new Set(['-', '#', ',', '(', ')', '+', '转', '轉', 'ext']);
+const EXT_SEP_TOKENS = new Set(['-', '#', ',', '转', '轉', 'ext']);
+const COLON_OR_RECIP_MARKERS = new Set([':', '：', '收', '转', '轉']);
 
 const utf8Encoder = new TextEncoder();
 
@@ -136,6 +146,73 @@ export function extractAddressTokenFeatures(
   feats[base + 21] = KW_NOISE.has(low) ? 1 : 0;
   feats[base + 22] = prevTok && prevTok.kind === 'digit' ? 1 : 0;
   feats[base + 23] = nextTok && nextTok.kind === 'digit' ? 1 : 0;
+
+  // 16 contact / phone (mobile, virtual ext, 700, 95013, landline) / mask features [96..111]
+  feats[base + 24] = tok.kind === 'mask' ? 1 : 0;
+  feats[base + 25] =
+    (prevTok !== null && prevTok.kind === 'mask') || (nextTok !== null && nextTok.kind === 'mask')
+      ? 1
+      : 0;
+  feats[base + 26] =
+    tok.kind === 'digit' &&
+    tok.text.length === 11 &&
+    tok.text[0] === '1' &&
+    tok.text[1] >= '3' &&
+    tok.text[1] <= '9'
+      ? 1
+      : 0;
+  feats[base + 27] =
+    tok.kind === 'digit' && tok.text.length >= 11 && tok.text.startsWith('700') ? 1 : 0;
+  feats[base + 28] =
+    tok.kind === 'digit' && tok.text.length >= 9 && tok.text.startsWith('95013') ? 1 : 0;
+  feats[base + 29] =
+    tok.kind === 'digit' &&
+    (tok.text === '400' ||
+      tok.text === '800' ||
+      ((tok.text.length === 3 || tok.text.length === 4) && tok.text[0] === '0'))
+      ? 1
+      : 0;
+  feats[base + 30] = tok.kind === 'digit' && (tok.text.length === 7 || tok.text.length === 8) ? 1 : 0;
+  feats[base + 31] =
+    tok.kind === 'digit' &&
+    tok.text.length === 3 &&
+    tok.text[0] === '1' &&
+    tok.text[1] >= '3' &&
+    tok.text[1] <= '9' &&
+    nextTok !== null &&
+    (nextTok.kind === 'mask' || nextTok.kind === 'punct')
+      ? 1
+      : 0;
+  feats[base + 32] =
+    tok.kind === 'digit' &&
+    (tok.text === '700' || tok.text === '95013') &&
+    nextTok !== null &&
+    (nextTok.kind === 'mask' || nextTok.kind === 'punct' || nextTok.kind === 'digit')
+      ? 1
+      : 0;
+  feats[base + 33] =
+    PHONE_SEP_TOKENS.has(low) &&
+    ((prevTok !== null && (prevTok.kind === 'digit' || prevTok.kind === 'mask')) ||
+      (nextTok !== null && (nextTok.kind === 'digit' || nextTok.kind === 'mask')))
+      ? 1
+      : 0;
+  feats[base + 34] = KW_PHONE_CUE.has(low) ? 1 : 0;
+  feats[base + 35] = KW_RECIPIENT_TITLE.has(low) ? 1 : 0;
+  feats[base + 36] = tok.kind === 'cjk' && KW_SURNAME.has(tok.text) ? 1 : 0;
+  feats[base + 37] =
+    (prevTok !== null && COLON_OR_RECIP_MARKERS.has(prevTok.text)) ||
+    (prev2Tok !== null && (prev2Tok.text === ':' || prev2Tok.text === '：'))
+      ? 1
+      : 0;
+  feats[base + 38] = nextTok !== null && KW_RECIPIENT_TITLE.has(nextTok.text.toLowerCase()) ? 1 : 0;
+  feats[base + 39] =
+    (tok.kind === 'digit' || tok.kind === 'mask') &&
+    tok.text.length >= 3 &&
+    tok.text.length <= 6 &&
+    prevTok !== null &&
+    EXT_SEP_TOKENS.has(prevTok.text.toLowerCase())
+      ? 1
+      : 0;
 
   return feats;
 }

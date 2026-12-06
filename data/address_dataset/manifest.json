@@ -1,0 +1,38 @@
+{
+  "schemaVersion": "mns.address_dataset.v2",
+  "contractId": "mns.address_bioes.v2",
+  "seed": 202604,
+  "createdAt": "2026-12-06T11:14:53.374096+00:00",
+  "counts": {
+    "train": 910,
+    "calibration": 168,
+    "holdout": 224
+  },
+  "scriptCounts": {
+    "train": {
+      "zh_hans": 260,
+      "zh_hant": 260,
+      "en": 260,
+      "mixed": 130
+    },
+    "calibration": {
+      "zh_hans": 48,
+      "zh_hant": 48,
+      "en": 48,
+      "mixed": 24
+    },
+    "holdout": {
+      "zh_hans": 64,
+      "zh_hant": 64,
+      "en": 64,
+      "mixed": 32
+    }
+  },
+  "zeroLeakage": true,
+  "fileChecksums": {
+    "train.jsonl": "19265dba9fbe1d1b5034981f07295f9173f93b22737aeb3debcec28f56354afb",
+    "calibration.jsonl": "0b3464f03445a0347f30fbce88173d00fe5955ad0c638d6541e412342a327143",
+    "holdout.jsonl": "579361c2c30b5d9989dec3178d1aac3c9d73bf828a90d1166c2573e69512ca65"
+  },
+  "customTrainFile": "custom_train.jsonl"
+}

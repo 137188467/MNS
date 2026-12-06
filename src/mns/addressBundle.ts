@@ -13,7 +13,7 @@ import {
 } from './ed25519Auth';
 import { ModelSnapshot } from './types';
 
-export const BUNDLE_SCHEMA_VERSION = 'mns.address_bundle.v1';
+export const BUNDLE_SCHEMA_VERSION = 'mns.address_bundle.v2';
 
 export interface SerializedExpertEntry {
   expertId: string;

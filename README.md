@@ -1,9 +1,9 @@
 # MNS：多神经网络协作系统
 
-MNS 是一个 CPU 优先的多专家神经网络协作系统（已交付至 **MNS 1.0**），包含 **React/Vite 浏览器实验台** 与 **Python 训练/推理及 HTTP 服务** 双端实现。项目覆盖两类核心能力：
+MNS 是一个 CPU 优先的多专家神经网络协作系统（已升级至 **MNS 2.0 / 13 槽位端到端地址契约**），包含 **React/Vite 浏览器实验台** 与 **Python 训练/推理及 HTTP 服务** 双端实现。项目覆盖两类核心能力：
 
 1. **多专家受控知识迁移与思维链基础引擎（MNS 0.4–0.6）**：独立专家模型、防篡改 `KnowledgePacket`、Replay 防遗忘、Copy-on-Write 事务式原子提交与回滚、多跳溯源与 EMA 动态剪枝、共享契约稀疏联合推理、多步 CoT 推理与轨迹蒸馏。
-2. **简 / 繁 / 英 / 混写多语地址识别生产闭环（M0–M6 / MNS 1.0）**：4 语参数隔离专长专家（`zh_hans` / `zh_hant` / `en` / `mixed`）、10 槽位 BIOES + Viterbi 合法解码、多国行政区划与邮编字典、4 步结构化思维链（去噪 → 稀疏初稿 → 层级校验/园区纠错/步级回溯 → 跨语种标准化）、零依赖 RFC 8032 Ed25519 非对称数字签名、版本化签名快照秒级恢复（`~90–115 ms`）与单专家原子热更新。
+2. **简 / 繁 / 英 / 混写多语地址与联系人识别闭环（M0–M7 / MNS 2.0）**：4 语参数隔离专长专家（`zh_hans` / `zh_hant` / `en` / `mixed`）、**13 槽位（含 `RECIPIENT` / `MOBILE` / `LANDLINE`）** 53 类 BIOES + Viterbi 合法解码、**全字段 `*` 脱敏支持**（姓名/手机/固话/详细地址）、**中国电商虚拟号（11位+分机）/ 工信部 700 隐私专号 / 95013 隐私中转号 / 400&800 热线 / 固话分机 / 英文海外号默认 `LANDLINE`**、持久化可演进 JSONL 数据集（`data/address_dataset/`）、4 步结构化思维链、RFC 8032 Ed25519 非对称数字签名、版本化签名快照秒级恢复与单专家原子热更新。
 
 ---
 
@@ -13,11 +13,25 @@ MNS 是一个 CPU 优先的多专家神经网络协作系统（已交付至 **MN
 - **不可变知识包与双向防线**：`KnowledgePacket` 支持 SHA-256 规范摘要（内容完整性）与 RFC 8032 Ed25519 非对称签名（发送者身份认证）；接收端按 Copy-on-Write 副本训练 + 门禁验证，未达标自动零漂移回滚。
 - **稀疏多专家联合推理**：基于独立校准集自动选择门控温度，支持 `fixed_weight`、`soft_gating`、`top1_gating`、`top2_gating` 策略，常规单语地址仅激活 1 个专家。
 - **4 步结构化地址思维链（CoT）**：
-  1. `step_1_normalize_denoise`：全角转半角、错别字 1:1 规范化、英文全大写/全小写恢复、尾部噪声（快递备注/收件人/电话）剥离；
-  2. `step_2_draft_tagging`：多专家稀疏神经序列标注 + Viterbi 100% 合法 BIOES 解码；
-  3. `step_3_verify_repair_backtrack`：行政区划与多国邮编校验、县级市与街道后园区/开发区残差纠错、故障主专家自动步级回溯；
-  4. `step_4_standardize_output`：跨语种标准化 JSON、缺省省市自动补全、香港中英双语路名映射与完整推理轨迹输出。
+  1. `step_1_normalize_denoise`：全角转半角（含 `＊→*`）、错别字 1:1 规范化、英文全大写/全小写恢复、纯快递备注剥离（收件人与电话不再剥入噪声，直接进入 13 槽位端到端标注）；
+  2. `step_2_draft_tagging`：112 维特征（含 `mask` 脱敏词元与虚拟号/700/95013/固话/姓氏特征）+ 多专家稀疏神经序列标注 + Viterbi 100% 合法 53 类 BIOES 解码；
+  3. `step_3_verify_repair_backtrack`：行政区划与 8 国邮编校验、县级市与街道后园区/开发区残差纠错、号码边界与防误杀护栏（防虚拟号/固话分机截断，防 `700号`/`400号`/`林和街道`/ZIP+4 误判）、故障主专家自动步级回溯；
+  4. `step_4_standardize_output`：13 槽位标准化 JSON（统一 `-` 分机连接、保留 `*` 脱敏信息、缺省省市补全、香港中英双语路名映射）与完整推理轨迹输出。
 - **浏览器实验台 + HTTP/JSON 批量服务**：支持浏览器「地址解析」页本地秒级加载 Python 导出的 Ed25519 签名快照（Python ↔ TypeScript 预测 100% 一致），也支持独立部署 Python HTTP/JSON 服务。
+
+---
+
+## 工作原理
+
+> **交互式工作原理图（纯静态零外部依赖，支持 5 种运行路径流向模拟、数据流透明窗与点击模块查看输入/输出）**：
+> - 本地直接双击打开：[public/mns_working_principle.html](public/mns_working_principle.html)
+> - 启动 `npm run dev` 后浏览器访问：`http://localhost:3000/mns_working_principle.html`
+> - 静态矢量全景图（GitHub 可直接预览）：[public/assets/mns_working_principle.svg](public/assets/mns_working_principle.svg)
+
+![MNS 2.0 多神经网络协作系统工作原理图](public/assets/mns_working_principle.svg)
+
+- **多专家的核心定位（Step 2）**：4 个参数隔离的轻量 CPU MLP 专家（`expert_zh_hans` / `expert_zh_hant` / `expert_en` / `expert_mixed`）担任逐词元序列标注主力。单语输入仅稀疏唤醒 1 个对口专家（Top-1，防跨语互扰且 CPU 延迟仅 `~1–3 ms`）；混写输入唤醒 2 个专家（Top-2）按中/英文 Token 逐字加权融合概率；业务新增句式支持单专家副本增量热更新，故障主专家由 Step 3 自动步级回溯并联动 EMA 剪枝。
+- **输入与输出**：原始文本去纯备注后切为 `N` 个 Token（含连续 `*` 脱敏块）→ 提取 `N × 112` 维特征送入激活专家 → 输出 `N × 53` 类 BIOES 概率矩阵经 Viterbi 解码为 13 槽位初稿 → 经 Step 3 行政区划/邮编校验与 700/虚拟号/姓名护栏后，在 Step 4 输出标准化 13 槽位 JSON 与 4 步可审计推理轨迹。
 
 ---
 
@@ -27,10 +41,13 @@ MNS 是一个 CPU 优先的多专家神经网络协作系统（已交付至 **MN
 src/                                  React/Vite 浏览器实验台与 TypeScript MNS 引擎
 src/mns/                              MLP、多专家推理、CoT、地址标注/字典/生命周期/Ed25519 与测试
 src/components/                       拓扑、数据、遥测、溯源、自动化测试与「地址解析」交互视图
-mns_py/                               Python MNS 引擎、地址 M0–M6、HTTP 服务与 pytest 套件
-data/address_gazetteer.json           简/繁/英行政区划、邮编、双语路名共享字典（Py/TS 单一事实源）
-public/assets/mns_address_bundle_v1.json  预导出并经 Ed25519 签名的 MNS 1.0 地址生产模型包
-ROADMAP_ADDRESS_MNS.md                简/繁/英地址识别 M0–M6 总实施计划与验收记录
+mns_py/                               Python MNS 引擎、地址 M0–M7、HTTP 服务与 pytest 套件
+data/address_gazetteer.json           简/繁/英行政区划、邮编、双语路名与联系人共享字典（Py/TS 单一事实源）
+data/address_dataset/                 持久化落盘的 v2 13 槽位训练集（train/calibration/holdout/custom_train.jsonl + manifest.json）
+public/mns_working_principle.html     MNS 2.0 交互式工作原理图（纯静态零依赖，可本地直开或随 Vite 访问）
+public/assets/mns_working_principle.svg  MNS 2.0 工作原理静态矢量图（用于 README 直接渲染）
+public/assets/mns_address_bundle_v2.json  预导出并经 Ed25519 签名的 MNS 2.0 13 槽位生产模型包
+ROADMAP_ADDRESS_MNS.md                简/繁/英地址识别 M0–M7 总实施计划与商用演进方案
 MNS_CoT_思维链实验报告.md              结构化思维链（Phase 1–3）实验报告
 MNS_0.5_实验结果与阶段总结.md          MNS 0.5 联合推理阶段总结
 MNS_0.4_实验结果与阶段总结.md          MNS 0.4 知识迁移阶段总结
@@ -74,7 +91,7 @@ npm run dev
 ```
 
 启动后在浏览器访问 `http://localhost:3000`：
-- 切换到顶部 **「地址解析」** 标签页，页面会自动加载并验签 `public/assets/mns_address_bundle_v1.json`，可直接输入简/繁/英/混写地址查看 10 槽位高亮切分、标准化 JSON、层级补全及 4 步 CoT 推理轨迹；
+- 切换到顶部 **「地址解析」** 标签页，页面会自动加载并验签 `public/assets/mns_address_bundle_v2.json`，可直接输入含收件人、虚拟号/700号/95013、固话分机或脱敏星号的简/繁/英/混写地址，查看 13 槽位高亮切分、标准化 JSON、层级补全及 4 步 CoT 推理轨迹；
 - 其他标签页可交互运行 MNS 0.4–0.6 训练、知识迁移、动态拓扑与自动化测试。
 
 ### 3. 启动方式 B：Python 地址识别 HTTP/JSON 服务
@@ -95,14 +112,15 @@ python -m mns_py.address_server --port 8765
 |---|---|---|
 | `--host` | `127.0.0.1` | 绑定监听地址（局域网访问可设为 `0.0.0.0`） |
 | `--port` | `8765` | HTTP 监听端口 |
-| `--bundle` | `public/assets/mns_address_bundle_v1.json` | 启动加载的 Ed25519 签名 Bundle 路径；文件不存在时自动训练并导出 |
-| `--export-only` | `false` | 仅重新训练、校准并导出签名 Bundle 后退出，不启动 HTTP 服务 |
+| `--bundle` | `public/assets/mns_address_bundle_v2.json` | 启动加载的 Ed25519 签名 Bundle 路径；文件不存在时自动训练并导出 |
+| `--dataset-dir` | `data/address_dataset` | 持久化 JSONL 训练数据集目录（`--export-only` 时自动合并 `custom_train.jsonl`） |
+| `--export-only` | `false` | 仅基于 `--dataset-dir` 重新训练、校准并导出签名 Bundle v2 后退出，不启动 HTTP 服务 |
 
 正常启动输出示例：
 
 ```text
-[MNS 1.0] Loaded signed bundle v1.0.0 in 87.1ms (checksum=10fbeebcbee3...)
-[MNS 1.0] Address HTTP/JSON Service listening on http://127.0.0.1:8765
+[MNS 2.0] Loaded signed bundle v2.0.0 in 166.0ms (checksum=eb0113899a20...)
+[MNS 2.0] Address HTTP/JSON Service listening on http://127.0.0.1:8765
 ```
 
 ### 4. 运行其他实验与基准脚本
@@ -164,7 +182,7 @@ Windows PowerShell（建议显式按 UTF-8 编码发送中文，避免控制台�
 
 ```powershell
 $body = [System.Text.Encoding]::UTF8.GetBytes(
-  (@{ text = "广东省茂名市高州市金山街道金山开发区金辉路29号"; strategy = "top2_gating" } | ConvertTo-Json -Compress)
+  (@{ text = "张*明 138****5678 广东省茂名市高州市金山街道金山开发区金辉路29号"; strategy = "top2_gating" } | ConvertTo-Json -Compress)
 )
 Invoke-RestMethod -Uri "http://127.0.0.1:8765/parse" `
   -Method Post `
@@ -177,29 +195,31 @@ curl：
 ```bash
 curl -s -X POST http://127.0.0.1:8765/parse \
   -H "Content-Type: application/json; charset=utf-8" \
-  -d '{"text":"广东省茂名市高州市金山街道金山开发区金辉路29号","strategy":"top2_gating"}'
+  -d '{"text":"张*明 138****5678 广东省茂名市高州市金山街道金山开发区金辉路29号","strategy":"top2_gating"}'
 ```
 
 Python 一行测试：
 
 ```powershell
-.venv\Scripts\python.exe -c "import json, urllib.request; req = urllib.request.Request('http://127.0.0.1:8765/parse', data=json.dumps({'text':'广东省茂名市高州市金山街道金山开发区金辉路29号'}, ensure_ascii=False).encode('utf-8'), headers={'Content-Type':'application/json; charset=utf-8'}); print(json.dumps(json.loads(urllib.request.urlopen(req).read().decode('utf-8')), ensure_ascii=False, indent=2))"
+.venv\Scripts\python.exe -c "import json, urllib.request; req = urllib.request.Request('http://127.0.0.1:8765/parse', data=json.dumps({'text':'张*明 138****5678 广东省茂名市高州市金山街道金山开发区金辉路29号'}, ensure_ascii=False).encode('utf-8'), headers={'Content-Type':'application/json; charset=utf-8'}); print(json.dumps(json.loads(urllib.request.urlopen(req).read().decode('utf-8')), ensure_ascii=False, indent=2))"
 ```
 
-典型返回示例（节选关键字段）：
+典型返回示例（13 槽位统一输出，无额外顶层字段，节选关键内容）：
 
 ```json
 {
-  "rawText": "广东省茂名市高州市金山街道金山开发区金辉路29号",
+  "rawText": "张*明 138****5678 广东省茂名市高州市金山街道金山开发区金辉路29号",
   "scriptProfile": { "dominant": "zh_hans" },
   "spans": [
-    { "slot": "ADMIN1", "start": 0, "end": 3, "text": "广东省" },
-    { "slot": "ADMIN2", "start": 3, "end": 6, "text": "茂名市" },
-    { "slot": "ADMIN3", "start": 6, "end": 9, "text": "高州市" },
-    { "slot": "TOWN", "start": 9, "end": 13, "text": "金山街道" },
-    { "slot": "POI_NOISE", "start": 13, "end": 18, "text": "金山开发区" },
-    { "slot": "ROAD", "start": 18, "end": 21, "text": "金辉路" },
-    { "slot": "HOUSE_NO", "start": 21, "end": 24, "text": "29号" }
+    { "slot": "RECIPIENT", "start": 0, "end": 3, "text": "张*明" },
+    { "slot": "MOBILE", "start": 4, "end": 15, "text": "138****5678" },
+    { "slot": "ADMIN1", "start": 16, "end": 19, "text": "广东省" },
+    { "slot": "ADMIN2", "start": 19, "end": 22, "text": "茂名市" },
+    { "slot": "ADMIN3", "start": 22, "end": 25, "text": "高州市" },
+    { "slot": "TOWN", "start": 25, "end": 29, "text": "金山街道" },
+    { "slot": "POI_NOISE", "start": 29, "end": 34, "text": "金山开发区" },
+    { "slot": "ROAD", "start": 34, "end": 37, "text": "金辉路" },
+    { "slot": "HOUSE_NO", "start": 37, "end": 40, "text": "29号" }
   ],
   "standardizedFields": {
     "ADMIN1": "广东省",
@@ -208,14 +228,16 @@ Python 一行测试：
     "TOWN": "金山街道",
     "ROAD": "金辉路",
     "HOUSE_NO": "29号",
-    "POI_NOISE": "金山开发区"
+    "POI_NOISE": "金山开发区",
+    "RECIPIENT": "张*明",
+    "MOBILE": "138****5678"
   },
   "hierarchyVerification": { "valid": true, "conflicts": [], "inferredMissing": {} },
-  "trace": { "backtrackCount": 0, "totalExpertCalls": 1, "totalLatencyMs": 2.6 }
+  "trace": { "backtrackCount": 0, "totalExpertCalls": 1, "totalLatencyMs": 2.9 }
 }
 ```
 
-### 3. 批量解析（`POST /parse_batch`，一次测简/繁/英/混写）
+### 3. 批量解析（`POST /parse_batch`，覆盖虚拟号 / 700 / 95013 / 固话分机 / 脱敏 / 繁英混写）
 
 Windows PowerShell：
 
@@ -223,10 +245,11 @@ Windows PowerShell：
 $batch = @{
   strategy = "top2_gating"
   texts = @(
-    "南山区粤海街到高新南一道9号3冻502室518057（放丰巢快递柜）",
-    "110 臺灣臺北市信義區西村里忠孝東路四段128號8樓之2",
-    "Suite 1205, 350 Fifth Ave., New York, NY 10118, USA",
-    "HK 九龍 旺角區 Nathan Rd 688號 Flat 12A"
+    "收件人:陈小明 手机:13987654321转8821 固话:0755-86661234转801 地址:广东省深圳市南山区粤海街道高新南一道**号3栋***室",
+    "李女士 700-12345678-4521 浙江省杭州市西湖区文新街道文三西路700号",
+    "周杰 95013-8888-1234 四川省成都市武侯区玉林街道天府大道400号",
+    "香港新界荃灣區青山公路68號嘉湖山莊翠湖居3座11樓E室 林先生收 +852 9*** 5678",
+    "Attn: John S***, Suite ***, 350 Fifth Ave., New York, NY 10016-2401, USA Tel: (415) ***-0192"
   )
 }
 $body = [System.Text.Encoding]::UTF8.GetBytes(($batch | ConvertTo-Json -Compress))
@@ -250,9 +273,9 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8765/parse_batch" `
 
 下面重点说明 **路径 3：如何准备训练数据、增量微调/全量重训并上线验证**。
 
-### 第一步：按 10 槽位统一 Schema 标注坏例样本
+### 第一步：按 13 槽位统一 Schema 标注坏例样本
 
-MNS 1.0 地址契约（`mns.address_bioes.v1`）固定支持以下 **10 个槽位**（字符偏移采用左闭右开 `[start, end)`，不可重叠）：
+MNS 2.0 地址契约（`mns.address_bioes.v2`）统一支持以下 **13 个槽位**（字符偏移采用左闭右开 `[start, end)`，支持 `*` 脱敏）：
 
 | 槽位 | 含义 | 示例 |
 |---|---|---|
@@ -261,11 +284,16 @@ MNS 1.0 地址契约（`mns.address_bioes.v1`）固定支持以下 **10 个槽�
 | `ADMIN2` | 地级市 / 地区 | `茂名市`、`深圳市`、`臺北市`、`New York` |
 | `ADMIN3` | 区 / 县 / 县级市 / 堂区 | `高州市`、`南山区`、`信義區`、`嘉模堂區` |
 | `TOWN` | 街道 / 镇 / 乡 / 里 / 社区 | `金山街道`、`北滘镇`、`西村里` |
-| `ROAD` | 道路 / 街 / 大道 / 巷弄 | `金辉路`、`高新南一道`、`Fifth Ave.` |
-| `HOUSE_NO` | 门牌号 | `29号`、`128號`、`350` |
-| `UNIT` | 楼栋 / 单元 / 楼层 / 室号 / 屋苑 | `3栋502室`、`Suite 1205`、`Flat 12A` |
+| `ROAD` | 道路 / 街 / 大道 / 巷弄 | `金辉路`、`高新南一道`、`***路`、`Fifth Ave.` |
+| `HOUSE_NO` | 门牌号 | `29号`、`**号`、`700号`、`128號`、`350` |
+| `UNIT` | 楼栋 / 单元 / 楼层 / 室号 / 屋苑 | `3栋502室`、`3栋***室`、`Suite ***`、`Flat 12A` |
 | `POSTCODE` | 邮政编码 | `518057`、`10118`、`SW1A 1AA` |
-| `POI_NOISE` | 园区 / 工业园 / 地标 / 快递备注 / 收件人电话 | `金山开发区`、`（放丰巢快递柜）`、`Tel: 415-555-0192` |
+| `POI_NOISE` | 园区 / 工业园 / 地标 / 纯备注 | `金山开发区`、`（放丰巢快递柜）` |
+| `RECIPIENT` | 收件人姓名 / 称谓（支持脱敏） | `张三`、`张*明`、`王*先生`、`John S***` |
+| `MOBILE` | 手机 / 电商虚拟号+分机 / 700专号 / 95013（支持脱敏） | `138****5678`、`13987654321-8821`、`700123456789012`、`95013-8888-1234` |
+| `LANDLINE` | 固话+分机 / 400&800热线 / 英文海外默认（支持脱敏） | `0755-86661234-801`、`400-***-6688`、`(415) ***-0192` |
+
+> **落盘数据与未来扩展**：完整训练/校准/留出集已持久化在 `data/address_dataset/`（`train.jsonl` / `calibration.jsonl` / `holdout.jsonl` / `manifest.json`），每条样本还额外保留了细粒度 `subParts`（楼栋/单元/楼层/室号/手机类型/分机号）。业务新增坏例可直接追加至 `data/address_dataset/custom_train.jsonl`，再运行 `python -m mns_py.address_server --export-only` 即可自动合入重训并重签 `mns_address_bundle_v2.json`。
 
 > **关键标注建议**：
 > 1. 同一类新句式建议准备 **20–50 条**多样化标注样本（覆盖不同地名、门牌、长度），并留出 **5–10 条**作为独立验证集（不参与训练），避免只喂 1 条死记硬背。
@@ -284,7 +312,11 @@ import urllib.request
 from pathlib import Path
 
 from mns_py.address_bundle import load_address_bundle
-from mns_py.address_dataset import build_m2_address_dataset, has_illegal_bioes_sequence
+from mns_py.address_dataset import (
+    DEFAULT_DATASET_DIR,
+    has_illegal_bioes_sequence,
+    load_address_dataset_dir,
+)
 from mns_py.address_schema import (
     AddressExample,
     AddressSpan,
@@ -328,8 +360,8 @@ rt = load_address_bundle(DEFAULT_BUNDLE_PATH, require_signature=True)
 target_expert_id = "expert_zh_hans"  # 可选: expert_zh_hans / expert_zh_hant / expert_en / expert_mixed
 staging = rt.engine.experts[target_expert_id].clone()
 
-# 3. 混合旧任务 Replay 样本防止灾难性遗忘（新样本适度重复 2~3 倍）
-ds = build_m2_address_dataset(seed=202604, train_per_script=120, cal_per_script=32, holdout_per_script=48)
+# 3. 从持久化目录加载旧任务 Replay 样本防止灾难性遗忘（新样本适度重复 2~3 倍）
+ds = load_address_dataset_dir(DEFAULT_DATASET_DIR, include_custom=True)
 replay_examples = [r.example for r in ds.train if r.example.script == "zh_hans"]
 old_holdout = [r.example for r in ds.independent_holdout if r.example.script == "zh_hans"]
 
@@ -357,7 +389,7 @@ print(f"旧集 F1: {pre_old.macro_f1:.4f} -> {post_old.macro_f1:.4f} | 新集 F1
 assert pre_old.macro_f1 - post_old.macro_f1 <= 0.02, "旧任务遗忘超限，已中止更新！"
 
 # 5. 推送至运行中的 HTTP 服务执行原子热更新（自动升级版本、重签 Ed25519 并写回磁盘）
-snap = dataclasses.replace(staging.export_snapshot(), model_version="v1.1.0")
+snap = dataclasses.replace(staging.export_snapshot(), model_version="v2.1.0")
 payload = {
     "expertId": target_expert_id,
     "snapshot": {
@@ -403,18 +435,18 @@ print("热更新结果:", urllib.request.urlopen(req).read().decode("utf-8"))
 npm test
 npm run lint
 npm run build
-python -m pytest -v mns_py/test_mns.py mns_py/test_cross_impl.py mns_py/test_address_m0_m1.py mns_py/test_address_m2.py mns_py/test_address_m3.py mns_py/test_address_m4.py mns_py/test_address_m5.py mns_py/test_address_m6.py
+python -m pytest -v mns_py/test_mns.py mns_py/test_cross_impl.py mns_py/test_address_m0_m1.py mns_py/test_address_m2.py mns_py/test_address_m3.py mns_py/test_address_m4.py mns_py/test_address_m5.py mns_py/test_address_m6.py mns_py/test_address_m7_contact_v2.py
 ```
 
 最近一次本地验证：
 
 | 检查 | 结果 |
 | --- | --- |
-| TypeScript 自动测试 (`npm test`) | **28/28 通过**（含 M0–M6 地址序列标注、多语字典、稀疏多专家、4 步 CoT、迁移/蒸馏/EMA 剪枝与 RFC 8032 Ed25519 持久化恢复） |
-| Python pytest（`.venv` + NumPy，含跨实现一致性与 M0–M6） | **48/48 通过** |
-| Python ↔ TypeScript 跨实现一致性 | 知识包 SHA-256 / `RejectionCode` 100% 一致；回归 & 四语地址前向误差 `< 1e-12`；字典校验、M3 四策略、M4 4 步 CoT（含真实未见中文县级市+开发区地址）与 M6 Ed25519 签名 Bundle 100% 一致 |
+| TypeScript 自动测试 (`npm test`) | **29/29 通过**（含 M0–M7 13 槽位地址、收件人/虚拟号/700/95013/固话分机/全字段脱敏与 RFC 8032 Ed25519 持久化恢复） |
+| Python pytest（`.venv` + NumPy，含跨实现一致性与 M0–M7） | **51/51 通过** |
+| Python ↔ TypeScript 跨实现一致性 | 知识包 SHA-256 / `RejectionCode` 100% 一致；112 维特征 × 53 类前向误差 `< 1e-12`；M4 4 步 CoT 与 M6/M7 Ed25519 签名 Bundle v2 100% 一致 |
 | TypeScript 类型检查 (`npm run lint`) | 0 错误 |
-| Vite 生产构建 (`npm run build`) | 通过（`381 ms`） |
+| Vite 生产构建 (`npm run build`) | 通过（`442 ms`） |
 | MNS 0.5 批量基准（3 任务 × 5 种子） | 30 组评测完成，68.4 秒，零校准/留出重叠 |
 | 结构化思维链消融（Phase 1–3，5 种子） | 多步推理 +87.5%~+94.3%；轨迹蒸馏 +74.6%；EMA 剪枝后稳态回溯 0.0% |
 
@@ -425,7 +457,7 @@ Python 测试在 NumPy 不可用时会自动缩小样本规模并走纯 Python �
 ## 当前边界
 
 - 专家目前在同一进程内运行，接口与不可变对象约束不能替代操作系统级隔离。
-- 地址神经序列标注器为轻量级 CPU 字符窗口 MLP（每专家约 1.6 万–2.2 万参数，单条 `~0.8–3 ms`），适合低延迟边缘/CPU 场景；对词典和训练集之外的极罕见非标准格式（如口语化描述、无后缀偏远村组、复杂海外多行地址），仍需按上文「补充训练数据 / 结构规则」持续迭代。
+- 地址神经序列标注器为轻量级 CPU 字符窗口 MLP（112→64→53，每专家约 1.07 万参数，单条 `~0.8–3 ms`），适合低延迟边缘/CPU 场景；对词典和训练集之外的极罕见非标准格式（如口语化描述、无后缀偏远村组、复杂海外多行地址），仍需按上文「补充训练数据 / 结构规则」持续迭代。
 - 当前多专家稀疏路由基于独立校准集的脚本特征与损失温度门控，尚未引入端到端训练的神经门控网络。
 - 自动化测试已覆盖 MNS 引擎与双端一致性，尚未引入完整浏览器 E2E 自动化点击测试。
 
@@ -452,10 +484,17 @@ Python 测试在 NumPy 不可用时会自动缩小样本规模并走纯 Python �
 3. 建立严格零泄漏多语地址持续学习与防遗忘基准（M0–M5：LwF Replay + WiSE-FT 权重巩固 + 4 步 CoT 边缘蒸馏 + 回溯联动 EMA 剪枝）。
 4. 交付 Python HTTP/JSON 批量解析服务（`mns_py/address_server.py`）与浏览器实验台「地址解析」实时交互页（`src/components/AddressParserView.tsx`），加载签名快照后双端预测 100% 一致。
 
+### MNS 2.0（M7）：13 槽位端到端契约、联系人/虚拟号/700/95013、全字段脱敏与持久化数据集（已完成）
+
+1. 将地址神经契约升级为 `mns.address_bioes.v2`（13 槽位 / 53 BIOES 标签），端到端支持 `RECIPIENT`、`MOBILE`、`LANDLINE`，复用 `spans`/`fields`/`standardizedFields` 输出，不新增顶层对象。
+2. `tokenize_address` 新增 `mask` 词元类型、特征扩至 112 维，全面覆盖姓名/手机/固话/详细地址 `*` 脱敏、中国电商 11 位虚拟号+分机、工信部 700 隐私专号、95013 中转号、400/800 热线、大陆/台港澳固话分机及英文海外默认 `LANDLINE`，并内置 `700号`/`400号`/`林和街道`/ZIP+4 防误杀护栏。
+3. 将 `train/calibration/holdout` 持久化为 `data/address_dataset/*.jsonl` + `manifest.json`（保留 `subParts` 细粒度部件与 `custom_train.jsonl` 增量入口），全量重训并签发 `public/assets/mns_address_bundle_v2.json`，通过 Python 51/51 + TypeScript 29/29 全量验证。
+
 ---
 
 ## 相关资料
 
+- [MNS 2.0 交互式工作原理图（HTML）](public/mns_working_principle.html) / [静态全景矢量图（SVG）](public/assets/mns_working_principle.svg)
 - [简 / 繁 / 英地址识别与解析总实施计划](ROADMAP_ADDRESS_MNS.md)
 - [MNS 结构化思维链（CoT Phase 1–3）实验报告](MNS_CoT_思维链实验报告.md)
 - [MNS 0.5 实验结果与阶段总结](MNS_0.5_实验结果与阶段总结.md)

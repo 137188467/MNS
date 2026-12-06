@@ -194,6 +194,19 @@ class AddressGazetteer:
             return val
         if slot == "POSTCODE":
             return val.upper()
+        if slot == "RECIPIENT":
+            val = re.sub(r"(?:转交|轉交|收)$", "", val).strip()
+            return val
+        if slot == "MOBILE":
+            # Normalize extension connectors (转/轉/#/,/分机) to '-' and clean spaces around '-'
+            norm = re.sub(r"\s*(?:分机|分機|转|轉|#|,)\s*", "-", val)
+            norm = re.sub(r"\s*-\s*", "-", norm)
+            norm = re.sub(r"^700-(\d|\*){8}-", lambda m: "700" + m.group(0)[4:], norm)
+            return norm.strip()
+        if slot == "LANDLINE":
+            norm = re.sub(r"\s*(?:分机|分機|转|轉|#|ext\.?)\s*", "-", val, flags=re.IGNORECASE)
+            norm = re.sub(r"\s*-\s*", "-", norm)
+            return norm.strip()
         return val
 
     def verify_admin_hierarchy(self, spans: Sequence[AddressSpan]) -> HierarchyVerificationResult:

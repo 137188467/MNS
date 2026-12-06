@@ -26,6 +26,8 @@ export interface AddressDatasetRecord {
   roadKey: string;
   hasNoise: boolean;
   hasTypo: boolean;
+  subParts?: Record<string, string>;
+  maskedFields?: string[];
 }
 
 export interface PoisonedAddressRecord {
@@ -119,6 +121,64 @@ function pick<T>(arr: readonly T[], rng: () => number): T {
   return arr[Math.floor(rng() * arr.length)];
 }
 
+function extractUnitSubParts(unit: string): Record<string, string> {
+  const sub: Record<string, string> = {};
+  const mB = unit.match(/([A-Za-z0-9东东西南北]+(?:栋|棟|幢|座|号楼|號樓)|(?:Block|Tower|Bldg)\s+[A-Za-z0-9]+)/);
+  if (mB) sub.building = mB[1];
+  const mU = unit.match(/([0-9]+(?:单元|單元|期)|(?:Unit)\s+[A-Za-z0-9]+)/);
+  if (mU) sub.unitNo = mU[1];
+  const mF = unit.match(/([0-9*]+(?:楼|樓|层|層)|(?:Fl\.?|Floor)\s*[0-9*]+)/);
+  if (mF) sub.floor = mF[1];
+  const mR = unit.match(/([0-9A-Za-z*]+(?:室|房|户|戶|舖)|(?:Rm|Room|Suite|Ste\.?|Apt\.?|Flat)\s+[0-9A-Za-z*]+)/);
+  if (mR) sub.room = mR[1];
+  return sub;
+}
+
+function maskAddressChunk(
+  slot: AddressSlot,
+  value: string
+): [string, boolean] {
+  if (value.includes('*') || value.length < 2) return [value, false];
+  if (slot === 'HOUSE_NO') {
+    if (value.endsWith('号') || value.endsWith('號')) return [`**${value.slice(-1)}`, true];
+    if (value[0] >= '0' && value[0] <= '9') return ['***', true];
+  } else if (slot === 'ROAD') {
+    if (value.endsWith('路') || value.endsWith('街') || value.endsWith('道') || value.endsWith('段')) {
+      return [`***${value.slice(-1)}`, true];
+    }
+    const words = value.split(' ');
+    if (words.length >= 2) return [`*** ${words[words.length - 1]}`, true];
+  } else if (slot === 'UNIT') {
+    const m = value.match(/(\d{2,4})(室|房|樓|楼)/);
+    if (m && m.index !== undefined) {
+      return [value.slice(0, m.index) + '***' + m[2] + value.slice(m.index + m[0].length), true];
+    }
+    const mEn = value.match(/(\d+[A-Za-z]?)$/);
+    if (mEn && mEn.index !== undefined) {
+      return [value.slice(0, mEn.index) + '***', true];
+    }
+  }
+  return [value, false];
+}
+
+function pickZhHansMobile(
+  gaz: AddressGazetteer,
+  rng: () => number
+): [string, string, string | null] {
+  const mbCfg = gaz.raw.contacts.mobiles.zh_hans;
+  const cat = pick(['standard', 'virtual_ext', 'cn_700', 'cn_95013'] as const, rng);
+  const num = pick(mbCfg[cat], rng);
+  let ext: string | null = null;
+  const mExt = num.match(/(?:-|转|轉|#|,)([0-9*]{3,6})$/);
+  if (mExt && (cat === 'virtual_ext' || cat === 'cn_700')) ext = mExt[1];
+  return [num, cat, ext];
+}
+
+function extractLandlineExt(num: string): string | null {
+  const m = num.match(/(?:转|轉|#|ext\.?\s*|-(?=\d{2,4}$))([0-9*]{2,5})$/i);
+  return m ? m[1] : null;
+}
+
 function buildZhHansSplit(
   gaz: AddressGazetteer,
   split: AddressSplitName,
@@ -126,19 +186,23 @@ function buildZhHansSplit(
   rng: () => number
 ): AddressDatasetRecord[] {
   const zh = gaz.raw.zh_hans;
+  const contacts = gaz.raw.contacts;
   const regions = zh.regions.filter((r) => r.split === split);
   const roads = zh.road_pools[split];
+  const recips = contacts.recipients.zh_hans[split];
+  const landlines = contacts.landlines.zh_hans;
   const regimes = [
     'zh_hans_standard',
     'zh_hans_abbr_missing_admin',
     'zh_hans_nospace_long',
     'zh_hans_typo',
+    'zh_hans_contact_masked',
   ];
   const records: AddressDatasetRecord[] = [];
   const seen = new Set<string>();
   let attempts = 0;
 
-  while (records.length < count && attempts < count * 8) {
+  while (records.length < count && attempts < count * 10) {
     attempts += 1;
     const regime = regimes[records.length % regimes.length];
     const reg = pick(regions, rng);
@@ -151,6 +215,8 @@ function buildZhHansSplit(
 
     let hasNoise = false;
     let hasTypo = false;
+    const subParts = extractUnitSubParts(unit);
+    const maskedFields: string[] = [];
     const parts: Array<[AddressSlot | null, string]> = [];
 
     if (regime === 'zh_hans_standard') {
@@ -207,7 +273,16 @@ function buildZhHansSplit(
         ['UNIT', unit],
         ['POI_NOISE', pick(zh.noise_phrases, rng)]
       );
-    } else {
+      if (rng() < 0.45) {
+        const rec = pick(recips, rng);
+        const [mob, mtype, mext] = pickZhHansMobile(gaz, rng);
+        subParts.mobileType = mtype;
+        if (mext) subParts.mobileExt = mext;
+        if (rec.includes('*')) maskedFields.push('RECIPIENT');
+        if (mob.includes('*')) maskedFields.push('MOBILE');
+        parts.push([null, ' '], ['RECIPIENT', rec], [null, ' '], ['MOBILE', mob]);
+      }
+    } else if (regime === 'zh_hans_typo') {
       const [townT, ok1] = injectTypo(town, zh.typo_replacements, rng);
       const [roadT, ok2] = ok1 ? [road, false] : injectTypo(road, zh.typo_replacements, rng);
       const [unitT, ok3] = ok1 || ok2 ? [unit, false] : injectTypo(unit, zh.typo_replacements, rng);
@@ -222,6 +297,71 @@ function buildZhHansSplit(
         ['UNIT', unitT]
       );
       if (rng() < 0.4) parts.push(['POSTCODE', postcode]);
+    } else {
+      const rec = pick(recips, rng);
+      const [mob, mtype, mext] = pickZhHansMobile(gaz, rng);
+      const land = pick(landlines, rng);
+      const lext = extractLandlineExt(land);
+      subParts.mobileType = mtype;
+      if (mext) subParts.mobileExt = mext;
+      if (rec.includes('*')) maskedFields.push('RECIPIENT');
+
+      let roadM = road;
+      let houseM = house;
+      let unitM = unit;
+      if (rng() < 0.45) {
+        const [hm, okHm] = maskAddressChunk('HOUSE_NO', house);
+        houseM = hm;
+        if (okHm) maskedFields.push('HOUSE_NO');
+      }
+      if (rng() < 0.35) {
+        const [um, okUm] = maskAddressChunk('UNIT', unit);
+        unitM = um;
+        if (okUm) maskedFields.push('UNIT');
+      }
+      if (rng() < 0.25) {
+        const [rm, okRm] = maskAddressChunk('ROAD', road);
+        roadM = rm;
+        if (okRm) maskedFields.push('ROAD');
+      }
+
+      const addrParts: Array<[AddressSlot | null, string]> = [];
+      if (reg.admin1 !== reg.admin2) addrParts.push(['ADMIN1', reg.admin1]);
+      addrParts.push(
+        ['ADMIN2', reg.admin2],
+        ['ADMIN3', dist.admin3],
+        ['TOWN', town],
+        ['ROAD', roadM],
+        ['HOUSE_NO', houseM],
+        ['UNIT', unitM]
+      );
+
+      const layout = pick(['head_mobile', 'tail_mobile', 'tail_landline', 'labelled_dual', 'glued_tail'] as const, rng);
+      if (layout === 'head_mobile') {
+        if (mob.includes('*')) maskedFields.push('MOBILE');
+        parts.push(['RECIPIENT', rec], [null, ' '], ['MOBILE', mob], [null, ' '], ...addrParts);
+      } else if (layout === 'tail_mobile') {
+        if (mob.includes('*')) maskedFields.push('MOBILE');
+        parts.push(...addrParts, [null, ' '], ['RECIPIENT', rec], [null, '收 '], ['MOBILE', mob]);
+      } else if (layout === 'tail_landline') {
+        if (land.includes('*')) maskedFields.push('LANDLINE');
+        if (lext) subParts.landlineExt = lext;
+        parts.push(...addrParts, [null, ' '], ['RECIPIENT', rec], [null, ' Tel:'], ['LANDLINE', land]);
+      } else if (layout === 'labelled_dual') {
+        if (mob.includes('*')) maskedFields.push('MOBILE');
+        if (land.includes('*')) maskedFields.push('LANDLINE');
+        if (lext) subParts.landlineExt = lext;
+        parts.push(
+          [null, '收件人:'], ['RECIPIENT', rec],
+          [null, ' 手机:'], ['MOBILE', mob],
+          [null, ' 固话:'], ['LANDLINE', land],
+          [null, ' 地址:'],
+          ...addrParts
+        );
+      } else {
+        if (mob.includes('*')) maskedFields.push('MOBILE');
+        parts.push(...addrParts, ['RECIPIENT', rec], ['MOBILE', mob]);
+      }
     }
 
     const ex = assembleExample(parts, 'zh_hans', '');
@@ -235,6 +375,8 @@ function buildZhHansSplit(
       roadKey: `zh_hans:${road}`,
       hasNoise,
       hasTypo,
+      subParts,
+      maskedFields: Array.from(new Set(maskedFields)).sort(),
     });
   }
   return records;
@@ -321,6 +463,18 @@ function buildZhHantSplit(
       regime = 'zh_hant_mo_parish';
     }
 
+    if (rng() < 0.35) {
+      const contacts = gaz.raw.contacts;
+      const rec = pick(contacts.recipients.zh_hant[split], rng);
+      if (rng() < 0.65) {
+        const mob = pick(contacts.mobiles.zh_hant, rng);
+        parts.push([null, ' '], ['RECIPIENT', rec], [null, '收 '], ['MOBILE', mob]);
+      } else {
+        const land = pick(contacts.landlines.zh_hant, rng);
+        parts.push([null, ' '], ['RECIPIENT', rec], [null, ' Tel:'], ['LANDLINE', land]);
+      }
+    }
+
     const ex = assembleExample(parts, 'zh_hant', '');
     if (seen.has(ex.text)) continue;
     seen.add(ex.text);
@@ -344,13 +498,18 @@ function buildEnSplit(
   rng: () => number
 ): AddressDatasetRecord[] {
   const en = gaz.raw.en;
+  const contacts = gaz.raw.contacts;
   const regions = en.regions.filter((r) => r.split === split);
   const roads = en.road_pools[split];
+  const recips = contacts.recipients.en[split];
+  const mobiles = contacts.mobiles.en;
+  const landlines = contacts.landlines.en;
   const regimes = [
     'en_us_standard',
     'en_uk_postcode',
     'en_ca_au_abbr',
     'en_noisy_nocomma_mixedcase',
+    'en_contact_masked',
   ];
 
   const records: AddressDatasetRecord[] = [];
@@ -404,6 +563,33 @@ function buildEnSplit(
         ['COUNTRY', c(country)],
         ['POI_NOISE', pick(en.noise_phrases, rng)],
       ];
+    } else if (regime === 'en_contact_masked') {
+      const rec = pick(recips, rng);
+      let unitM = unit;
+      let houseM = house;
+      if (rng() < 0.4) [unitM] = maskAddressChunk('UNIT', unit);
+      if (rng() < 0.3) [houseM] = maskAddressChunk('HOUSE_NO', house);
+      parts = [
+        [null, 'Attn:'],
+        ['RECIPIENT', rec],
+        [null, ','],
+        ['UNIT', unitM],
+        [null, ','],
+        ['HOUSE_NO', houseM],
+        ['ROAD', road],
+        [null, ','],
+        ['ADMIN2', city],
+        [null, ','],
+        ['ADMIN1', admin1],
+        ['POSTCODE', postcode],
+        [null, ','],
+        ['COUNTRY', country],
+      ];
+      if (rng() < 0.7) {
+        parts.push([null, 'Tel:'], ['LANDLINE', pick(landlines, rng)]);
+      } else {
+        parts.push([null, 'Mobile:'], ['MOBILE', pick(mobiles, rng)]);
+      }
     } else if (regime === 'en_uk_postcode') {
       parts = [
         ['UNIT', unit],
@@ -501,6 +687,17 @@ function buildMixedSplit(
     ];
     if (rng() < 0.5) parts.push(['POSTCODE', tpl.postcode]);
     if (hasNoise) parts.push(['POI_NOISE', pick(noises, rng)]);
+    if (rng() < 0.45) {
+      const contacts = gaz.raw.contacts;
+      const mixedRecips = [...contacts.recipients.zh_hans[split], ...contacts.recipients.zh_hant[split]];
+      const rec = pick(mixedRecips, rng);
+      if (rng() < 0.65) {
+        const [mob] = pickZhHansMobile(gaz, rng);
+        parts.push(['RECIPIENT', rec], ['MOBILE', mob]);
+      } else {
+        parts.push(['RECIPIENT', rec], [null, 'Tel:'], ['LANDLINE', pick(contacts.landlines.zh_hant, rng)]);
+      }
+    }
 
     const ex = assembleExample(parts, 'mixed', ' ');
     if (seen.has(ex.text)) continue;

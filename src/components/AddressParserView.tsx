@@ -20,29 +20,34 @@ interface PresetSample {
 
 const PRESET_SAMPLES: readonly PresetSample[] = [
   {
-    label: '简体·错别字+缺省省市+备注',
+    label: '简体·脱敏姓名+手机+县级市+开发区',
     tag: 'zh_hans',
-    text: '南山区粤海街到高新南一道９号３冻502室518057（放丰巢快递柜）',
+    text: '张*明 138****5678 广东省茂名市高州市金山街道金山开发区金辉路29号',
   },
   {
-    label: '台湾繁体·段/巷/弄/郵遞區號',
+    label: '电商虚拟号+固话分机+脱敏门牌',
+    tag: 'zh_hans',
+    text: '收件人:陈小明 手机:13987654321转8821 固话:0755-86661234转801 地址:广东省深圳市南山区粤海街道高新南一道**号3栋***室',
+  },
+  {
+    label: '700专号+700号门牌防误杀',
+    tag: 'zh_hans',
+    text: '李女士 700-12345678-4521 浙江省杭州市西湖区文新街道文三西路700号',
+  },
+  {
+    label: '95013隐私号+400号门牌防误杀',
+    tag: 'zh_hans',
+    text: '周杰 95013-8888-1234 四川省成都市武侯区玉林街道天府大道400号',
+  },
+  {
+    label: '香港繁体·屋邨+脱敏收件人手机',
     tag: 'zh_hant',
-    text: '700臺灣臺南市中西區赤嵌里民生路一段28號7樓之2',
+    text: '香港新界荃灣區青山公路68號嘉湖山莊翠湖居3座11樓E室 林先生收 +852 9*** 5678',
   },
   {
-    label: '香港繁体·屋邨+電話備註',
-    tag: 'zh_hant',
-    text: '香港新界荃灣區青山公路68號嘉湖山莊翠湖居3座11樓E室林先生轉交 +852 9234 5678',
-  },
-  {
-    label: '澳門繁体·堂區+大馬路',
-    tag: 'zh_hant',
-    text: '澳門氹仔嘉模堂區地堡街45號3樓A座',
-  },
-  {
-    label: '英文·无逗号全大写+Tel噪声',
+    label: '英文·脱敏姓名+门牌+海外固话',
     tag: 'en',
-    text: 'FL 8 RM 804 221B WACKER DR MELBOURNE VIC 3000 AUSTRALIA Tel: (415) 555-0192',
+    text: 'Attn: John S***, Suite ***, 350 Fifth Ave., New York, NY 10118, USA Tel: (415) ***-0192',
   },
   {
     label: '跨境混写·香港中英双语',
@@ -61,7 +66,10 @@ const SLOT_META: Record<AddressSlot, { label: string; bg: string; border: string
   HOUSE_NO: { label: '门牌/巷弄', bg: 'bg-amber-100', border: 'border-amber-300', text: 'text-amber-900' },
   UNIT: { label: '楼栋/单元/室', bg: 'bg-orange-100', border: 'border-orange-300', text: 'text-orange-900' },
   POSTCODE: { label: '邮编/ZIP', bg: 'bg-rose-100', border: 'border-rose-300', text: 'text-rose-900' },
-  POI_NOISE: { label: '备注/电话噪声', bg: 'bg-slate-200', border: 'border-slate-300', text: 'text-slate-700' },
+  POI_NOISE: { label: '园区/备注', bg: 'bg-slate-200', border: 'border-slate-300', text: 'text-slate-700' },
+  RECIPIENT: { label: '收件人', bg: 'bg-fuchsia-100', border: 'border-fuchsia-300', text: 'text-fuchsia-900' },
+  MOBILE: { label: '手机/虚拟/700', bg: 'bg-teal-100', border: 'border-teal-300', text: 'text-teal-900' },
+  LANDLINE: { label: '固话/400/海外', bg: 'bg-lime-100', border: 'border-lime-300', text: 'text-lime-900' },
 };
 
 type ParseMode = 'cot_4step' | AddressInferenceStrategy;
@@ -105,7 +113,7 @@ function renderHighlightedText(rawText: string, spans: readonly AddressSpan[]): 
 
 export const AddressParserView: React.FC = () => {
   const [runtime, setRuntime] = useState<RestoredAddressRuntime | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string>('正在加载 Python 导出的 MNS 1.0 签名地址模型包...');
+  const [statusMsg, setStatusMsg] = useState<string>('正在加载 Python 导出的 MNS 2.0（13 槽位）签名地址模型包...');
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [inputText, setInputText] = useState<string>(PRESET_SAMPLES[0].text);
   const [mode, setMode] = useState<ParseMode>('cot_4step');
@@ -119,7 +127,7 @@ export const AddressParserView: React.FC = () => {
     let cancelled = false;
     async function loadPretrained() {
       try {
-        const resp = await fetch('/assets/mns_address_bundle_v1.json');
+        const resp = await fetch('/assets/mns_address_bundle_v2.json');
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const bundleJson = (await resp.json()) as AddressSystemBundle;
         const coordKp = keyPairFromDeterministicLabel('coordinator_mns');
@@ -151,7 +159,7 @@ export const AddressParserView: React.FC = () => {
 
   const handleTrainInBrowser = async () => {
     setIsLoading(true);
-    setStatusMsg('正在浏览器端 CPU 现场训练 4 个专长专家并签署 MNS 1.0 Bundle...');
+    setStatusMsg('正在浏览器端 CPU 现场训练 4 个 13 槽位专长专家并签署 MNS 2.0 Bundle...');
     await new Promise((r) => setTimeout(r, 30));
     try {
       const ds = buildM2AddressDataset({

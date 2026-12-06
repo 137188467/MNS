@@ -1573,8 +1573,8 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
           () => {
             const ds = buildM2AddressDataset({
               seed: 202604,
-              trainPerScript: 56,
-              calPerScript: 18,
+              trainPerScript: 80,
+              calPerScript: 20,
               holdoutPerScript: 32,
             });
             const hansTrain = ds.train.filter((r) => r.example.script === 'zh_hans').map((r) => r.example);
@@ -1586,10 +1586,10 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
             const teacherHans = new AddressSequenceTagger({
               expertId: 'expert_zh_hans_m5',
               scriptSpecialty: 'zh_hans',
-              hiddenDim: 48,
+              hiddenDim: 56,
               seed: 202604,
             });
-            teacherHans.train(hansTrain, { epochs: 22, batchSize: 32, learningRate: 0.015, seed: 202604 });
+            teacherHans.train(hansTrain, { epochs: 28, batchSize: 24, learningRate: 0.015, seed: 202604 });
 
             const baseHant = new AddressSequenceTagger({
               expertId: 'student_zh_hant_m5',
@@ -1895,6 +1895,78 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
               expected: 'RFC 8032 Ed25519 通过，区分完整性与身份认证，Bundle 验签秒级恢复 (<500ms) 且篡改 100% 拦截',
               actual: `rfc8032=${rfcOk}, auth=${authOk}, sigVerified=${restored.signatureVerified}, restore=${restored.restoreMs.toFixed(1)}ms, tamperBlocked=${tamperBlocked}`,
               detail: `bundle=${restored.bundleVersion}, sha256=${restored.bundleChecksum.slice(0, 12)}...`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_address_m7_13slot_contact_virtual_and_masking',
+      name: '地址识别 M7 (MNS 2.0)：13 槽位收件人/虚拟号/700/95013/固话分机与全字段脱敏',
+      run: () =>
+        measureTest(
+          'test_address_m7_13slot_contact_virtual_and_masking',
+          '地址识别 M7 (MNS 2.0)：13 槽位收件人/虚拟号/700/95013/固话分机与全字段脱敏',
+          '地址识别 M7',
+          () => {
+            const ds = buildM2AddressDataset({
+              seed: 202604,
+              trainPerScript: 75,
+              calPerScript: 20,
+              holdoutPerScript: 25,
+            });
+            const experts: AddressSequenceTagger[] = [];
+            const scripts = ['zh_hans', 'zh_hant', 'en', 'mixed'] as const;
+            scripts.forEach((sc, idx) => {
+              const t = new AddressSequenceTagger({
+                expertId: `expert_m7_${sc}`,
+                scriptSpecialty: sc,
+                hiddenDim: 56,
+                seed: 202604 + idx * 17,
+              });
+              t.train(
+                ds.train.filter((r) => r.example.script === sc).map((r) => r.example),
+                { epochs: 22, batchSize: 32, learningRate: 0.015, seed: 202604 + idx * 17 }
+              );
+              experts.push(t);
+            });
+            const eng = new AddressMultiExpertEngine({ experts });
+            eng.calibrate(ds.calibration);
+            const cot = new AddressCotExecutor({ engine: eng });
+
+            const maskToks = tokenizeAddress('张*明 138****5678 高新南一道**号').filter(
+              (t) => t.kind === 'mask'
+            );
+            const maskOk = maskToks.length === 3 && maskToks[1].text === '****';
+
+            const r1 = cot.parse(
+              '收件人:陈小明 手机:13987654321转8821 固话:0755-86661234转801 地址:广东省深圳市南山区粤海街道高新南一道**号3栋***室'
+            );
+            const r2 = cot.parse('李女士 700-12345678-4521 浙江省杭州市西湖区文新街道文三西路700号');
+            const r3 = cot.parse('周杰 95013-8888-1234 四川省成都市武侯区玉林街道天府大道400号');
+            const r4 = cot.parse(
+              'Attn: John S***, Suite ***, 350 Fifth Ave., New York, NY 10016-2401, USA Tel: (415) ***-0192'
+            );
+
+            const vOk =
+              r1.standardizedFields.MOBILE === '13987654321-8821' &&
+              r1.standardizedFields.LANDLINE === '0755-86661234-801' &&
+              r1.standardizedFields.RECIPIENT === '陈小明';
+            const n700Ok =
+              r2.standardizedFields.MOBILE === '70012345678-4521' &&
+              r2.standardizedFields.HOUSE_NO === '700号';
+            const n95013Ok =
+              r3.standardizedFields.MOBILE === '95013-8888-1234' &&
+              r3.standardizedFields.HOUSE_NO === '400号';
+            const enOk =
+              r4.standardizedFields.POSTCODE === '10016-2401' &&
+              r4.standardizedFields.LANDLINE === '(415) ***-0192';
+
+            const passed = maskOk && vOk && n700Ok && n95013Ok && enOk;
+            return {
+              passed,
+              expected: '13 槽位(53标签) + mask 分词正确，虚拟号/700/95013/固话分机/海外默认 LANDLINE 及 700号/400号/ZIP+4 防误杀全部通过',
+              actual: `mask=${maskOk}, virtual=${vOk}, 700=${n700Ok}, 95013=${n95013Ok}, en=${enOk}`,
+              detail: `r1=${r1.standardizedFields.MOBILE}/${r1.standardizedFields.LANDLINE}, r2=${r2.standardizedFields.MOBILE}/${r2.standardizedFields.HOUSE_NO}`,
             };
           }
         ),

@@ -37,9 +37,9 @@ from .types import (
     SequenceKnowledgeSample,
 )
 
-ADDRESS_FEATURE_DIM = 96
+ADDRESS_FEATURE_DIM = 112
 
-# Keyword/suffix sets for multilingual address cue features (identical in Python & TS)
+# Keyword/suffix sets for multilingual address & contact cue features (identical in Python & TS)
 KW_COUNTRY = frozenset({"中国", "中國", "香港", "澳门", "澳門", "台湾", "台灣", "usa", "us", "uk", "canada", "ca", "australia", "au", "hk", "tw", "cn", "china"})
 KW_ADMIN1 = frozenset({"省", "州", "ny", "ca", "tx", "fl", "wa", "on", "bc", "nsw", "vic", "california", "texas", "york"})
 KW_ADMIN2 = frozenset({"市", "郡", "盟", "city", "london", "toronto", "sydney", "seattle", "austin", "boston"})
@@ -48,7 +48,14 @@ KW_TOWN = frozenset({"街", "道", "镇", "鎮", "乡", "鄉", "里", "村", "�
 KW_ROAD = frozenset({"路", "街", "道", "段", "st", "ave", "rd", "blvd", "dr", "ln", "way", "pl", "street", "avenue", "road", "boulevard", "drive", "parkway"})
 KW_HOUSE = frozenset({"号", "號", "弄", "巷", "no", "#"})
 KW_UNIT = frozenset({"栋", "棟", "幢", "座", "单", "單", "元", "楼", "樓", "层", "層", "室", "房", "户", "戶", "邨", "苑", "apt", "suite", "ste", "unit", "flat", "fl", "rm", "bldg", "tower", "block"})
-KW_NOISE = frozenset({"收", "转", "轉", "电", "電", "话", "話", "手", "机", "機", "tel", "phone", "attn", "mr", "ms", "mrs", "备", "備", "注", "註"})
+KW_NOISE = frozenset({"备", "備", "注", "註", "丰", "巢", "快", "递", "遞", "柜", "櫃", "工", "作", "日", "送", "达", "達", "放", "近", "致"})
+KW_RECIPIENT_TITLE = frozenset({"先", "生", "女", "士", "小", "姐", "总", "總", "老", "师", "師", "收", "转", "轉", "交", "mr", "ms", "mrs", "miss", "dr", "attn"})
+KW_PHONE_CUE = frozenset({"手", "机", "機", "电", "電", "话", "話", "固", "座", "分", "转", "轉", "tel", "phone", "mob", "mobile", "cell", "ext", "call"})
+KW_SURNAME = frozenset(
+    "王李张刘陈杨黄赵周吴徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦傅方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤張劉陳楊黃趙吳馬許韓鄧謝蘇呂蔣葉盧鍾陸譚賈韋賴歐陽"
+)
+_PHONE_SEP_TOKENS = frozenset({"-", "#", ",", "(", ")", "+", "转", "轉", "ext"})
+_EXT_SEP_TOKENS = frozenset({"-", "#", ",", "转", "轉", "ext"})
 
 
 def fnv1a_32(text: str) -> int:
@@ -133,6 +140,64 @@ def extract_address_token_features(tokens: Sequence[AddressToken], index: int) -
     feats[base + 21] = 1.0 if low in KW_NOISE else 0.0
     feats[base + 22] = 1.0 if (prev_tok is not None and prev_tok.kind == "digit") else 0.0
     feats[base + 23] = 1.0 if (next_tok is not None and next_tok.kind == "digit") else 0.0
+
+    # 16 contact / phone (mobile, virtual ext, 700, 95013, landline) / mask features [96..111]
+    feats[base + 24] = 1.0 if tok.kind == "mask" else 0.0
+    feats[base + 25] = 1.0 if (
+        (prev_tok is not None and prev_tok.kind == "mask")
+        or (next_tok is not None and next_tok.kind == "mask")
+    ) else 0.0
+    feats[base + 26] = 1.0 if (
+        tok.kind == "digit" and len(tok.text) == 11 and tok.text[0] == "1" and tok.text[1] in "3456789"
+    ) else 0.0
+    feats[base + 27] = 1.0 if (
+        tok.kind == "digit" and len(tok.text) >= 11 and tok.text.startswith("700")
+    ) else 0.0
+    feats[base + 28] = 1.0 if (
+        tok.kind == "digit" and len(tok.text) >= 9 and tok.text.startswith("95013")
+    ) else 0.0
+    feats[base + 29] = 1.0 if (
+        tok.kind == "digit"
+        and (tok.text in ("400", "800") or (len(tok.text) in (3, 4) and tok.text[0] == "0"))
+    ) else 0.0
+    feats[base + 30] = 1.0 if (tok.kind == "digit" and len(tok.text) in (7, 8)) else 0.0
+    feats[base + 31] = 1.0 if (
+        tok.kind == "digit"
+        and len(tok.text) == 3
+        and tok.text[0] == "1"
+        and tok.text[1] in "3456789"
+        and next_tok is not None
+        and next_tok.kind in ("mask", "punct")
+    ) else 0.0
+    feats[base + 32] = 1.0 if (
+        tok.kind == "digit"
+        and tok.text in ("700", "95013")
+        and next_tok is not None
+        and next_tok.kind in ("mask", "punct", "digit")
+    ) else 0.0
+    feats[base + 33] = 1.0 if (
+        low in _PHONE_SEP_TOKENS
+        and (
+            (prev_tok is not None and prev_tok.kind in ("digit", "mask"))
+            or (next_tok is not None and next_tok.kind in ("digit", "mask"))
+        )
+    ) else 0.0
+    feats[base + 34] = 1.0 if low in KW_PHONE_CUE else 0.0
+    feats[base + 35] = 1.0 if low in KW_RECIPIENT_TITLE else 0.0
+    feats[base + 36] = 1.0 if (tok.kind == "cjk" and tok.text in KW_SURNAME) else 0.0
+    feats[base + 37] = 1.0 if (
+        (prev_tok is not None and prev_tok.text in (":", "：", "收", "转", "轉"))
+        or (prev2_tok is not None and prev2_tok.text in (":", "："))
+    ) else 0.0
+    feats[base + 38] = 1.0 if (
+        next_tok is not None and next_tok.text.lower() in KW_RECIPIENT_TITLE
+    ) else 0.0
+    feats[base + 39] = 1.0 if (
+        tok.kind in ("digit", "mask")
+        and 3 <= len(tok.text) <= 6
+        and prev_tok is not None
+        and prev_tok.text.lower() in _EXT_SEP_TOKENS
+    ) else 0.0
 
     return feats
 
