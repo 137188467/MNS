@@ -288,3 +288,51 @@ export function buildPoisonedPacket(
     ],
   };
 }
+
+export interface CompositeBenchmark {
+  calibration: Sample[];
+  holdout: Sample[];
+  regimes: Array<{ label: string; samples: Sample[] }>;
+}
+
+/**
+ * Generates disjoint calibration and holdout sets spanning 3 specialist domains:
+ * 1) Shared Target Task: x1, x2 in [-1.0, 1.0]
+ * 2) Student B Legacy Affine: x1 in [-2.0, -1.1], x2 in [-1.0, 1.0]
+ * 3) Student C Legacy Quadratic: x1 in [1.1, 2.0], x2 in [-1.0, 1.0]
+ */
+export function buildCompositeBenchmark(taskLabel: TaskId = 'multiply', baseSeed = 202603): CompositeBenchmark {
+  const calShared = generateTaskSamples(taskLabel, 60, baseSeed + 501);
+  const calBOld = generateOldTaskSamples('linear_affine', 60, baseSeed + 502);
+  const calCOld = generateOldTaskSamples('radial_norm', 60, baseSeed + 503);
+
+  const holdShared = generateTaskSamples(taskLabel, 300, baseSeed + 601);
+  const holdBOld = generateOldTaskSamples('linear_affine', 300, baseSeed + 602);
+  const holdCOld = generateOldTaskSamples('radial_norm', 300, baseSeed + 603);
+
+  return {
+    calibration: [...calShared, ...calBOld, ...calCOld],
+    holdout: [...holdShared, ...holdBOld, ...holdCOld],
+    regimes: [
+      { label: `主任务域 (${taskLabel})`, samples: holdShared },
+      { label: '左区仿射域 (linear_affine)', samples: holdBOld },
+      { label: '右区二次域 (radial_norm)', samples: holdCOld },
+    ],
+  };
+}
+
+/**
+ * Generates noisy/inverted training data for candidate expert network_D
+ * so dynamic routing can detect unreliable teachers and prune low-utility links.
+ */
+export function buildNoisyCandidateSamples(taskLabel: TaskId = 'multiply', baseSeed = 202603): Sample[] {
+  const rng = createSeededRng(baseSeed + 701);
+  const samples: Sample[] = [];
+  for (let i = 0; i < 400; i++) {
+    const x: [number, number] = [-1 + rng() * 2, -1 + rng() * 2];
+    const noisyY = -0.8 * evaluateTargetTask(taskLabel, x) + (rng() - 0.5) * 0.9;
+    samples.push({ x, y: noisyY });
+  }
+  return samples;
+}
+

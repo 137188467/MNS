@@ -17,7 +17,7 @@ import {
 
 export interface ExpertInitConfig {
   expertId: string;
-  role: 'teacher' | 'student_relay' | 'student_leaf';
+  role: 'teacher' | 'student_relay' | 'student_leaf' | 'candidate_unreliable';
   primaryTask: string;
   oldTask: OldTaskId | null;
   layerSizes?: number[];
@@ -33,12 +33,13 @@ export interface ReceiveLearnOptions {
   maxForgettingRatio: number;
   forgettingAbsTolerance: number;
   minImprovementRatio: number;
+  lrDecay?: 'cosine' | 'constant';
   seed?: number;
 }
 
 export class ExpertNetwork {
   public readonly expertId: string;
-  public readonly role: 'teacher' | 'student_relay' | 'student_leaf';
+  public readonly role: 'teacher' | 'student_relay' | 'student_leaf' | 'candidate_unreliable';
   public readonly primaryTask: string;
   public readonly oldTask: OldTaskId | null;
 
@@ -93,12 +94,14 @@ export class ExpertNetwork {
     epochs: number,
     learningRate = 0.014,
     seed = 1001,
-    holdoutForCurve?: Sample[]
+    holdoutForCurve?: Sample[],
+    lrDecay: 'cosine' | 'constant' = 'cosine'
   ): EpochMetric[] {
     return this.mlp.fit(samples, {
       epochs,
       batchSize: 64,
       learningRate,
+      lrDecay,
       seed,
       onEvaluateEpoch: holdoutForCurve
         ? (epoch) => {
@@ -429,6 +432,7 @@ export class ExpertNetwork {
       epochs: options.epochs,
       batchSize: 64,
       learningRate: 0.012,
+      lrDecay: options.lrDecay ?? 'cosine',
       seed: (options.seed ?? 4242) + 7,
       onEvaluateEpoch: (epoch) => {
         if (epoch === 1 || epoch === options.epochs || epoch % 8 === 0) {

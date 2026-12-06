@@ -130,12 +130,17 @@ class CpuMlp:
         learning_rate: float = 0.012,
         seed: int = 1001,
         on_evaluate_epoch: Optional[Callable[[int, float], Optional[Dict[str, float]]]] = None,
+        lr_decay: str = "cosine",
     ) -> List[EpochMetric]:
         if not samples:
             return []
         if HAS_NUMPY:
-            return self._fit_numpy(samples, epochs, batch_size, learning_rate, seed, on_evaluate_epoch)
-        return self._fit_pure_python(samples, epochs, batch_size, learning_rate, seed, on_evaluate_epoch)
+            return self._fit_numpy(
+                samples, epochs, batch_size, learning_rate, seed, on_evaluate_epoch, lr_decay
+            )
+        return self._fit_pure_python(
+            samples, epochs, batch_size, learning_rate, seed, on_evaluate_epoch, lr_decay
+        )
 
     def _fit_numpy(
         self,
@@ -145,6 +150,7 @@ class CpuMlp:
         learning_rate: float,
         seed: int,
         on_evaluate_epoch: Optional[Callable[[int, float], Optional[Dict[str, float]]]],
+        lr_decay: str = "cosine",
     ) -> List[EpochMetric]:
         np_rng = np.random.default_rng(seed)
         x_all = np.asarray([s.x for s in samples], dtype=np.float64)
@@ -161,9 +167,17 @@ class CpuMlp:
         vb_np = [np.asarray(layer, dtype=np.float64) for layer in self.v_b]
 
         beta1, beta2, eps = 0.9, 0.999, 1e-8
+        min_lr = learning_rate * 0.12
         curve: List[EpochMetric] = []
 
         for epoch in range(1, epochs + 1):
+            if lr_decay == "cosine" and epochs > 1:
+                current_lr = min_lr + 0.5 * (learning_rate - min_lr) * (
+                    1.0 + math.cos(math.pi * (epoch - 1) / (epochs - 1))
+                )
+            else:
+                current_lr = learning_rate
+
             perm = np_rng.permutation(n)
             epoch_loss_sum = 0.0
 
@@ -205,11 +219,11 @@ class CpuMlp:
                     assert gw is not None and gb is not None
                     mw_np[l] = beta1 * mw_np[l] + (1.0 - beta1) * gw
                     vw_np[l] = beta2 * vw_np[l] + (1.0 - beta2) * (gw * gw)
-                    w_np[l] -= learning_rate * (mw_np[l] / bc1) / (np.sqrt(vw_np[l] / bc2) + eps)
+                    w_np[l] -= current_lr * (mw_np[l] / bc1) / (np.sqrt(vw_np[l] / bc2) + eps)
 
                     mb_np[l] = beta1 * mb_np[l] + (1.0 - beta1) * gb
                     vb_np[l] = beta2 * vb_np[l] + (1.0 - beta2) * (gb * gb)
-                    b_np[l] -= learning_rate * (mb_np[l] / bc1) / (np.sqrt(vb_np[l] / bc2) + eps)
+                    b_np[l] -= current_lr * (mb_np[l] / bc1) / (np.sqrt(vb_np[l] / bc2) + eps)
 
             # Sync back to plain lists for clean snapshot/JSON portability
             self.weights = [arr.tolist() for arr in w_np]
@@ -240,6 +254,7 @@ class CpuMlp:
         learning_rate: float,
         seed: int,
         on_evaluate_epoch: Optional[Callable[[int, float], Optional[Dict[str, float]]]],
+        lr_decay: str = "cosine",
     ) -> List[EpochMetric]:
         rng = random.Random(seed)
         n = len(samples)
@@ -248,9 +263,17 @@ class CpuMlp:
         num_layers = len(self.weights)
 
         beta1, beta2, eps = 0.9, 0.999, 1e-8
+        min_lr = learning_rate * 0.12
         curve: List[EpochMetric] = []
 
         for epoch in range(1, epochs + 1):
+            if lr_decay == "cosine" and epochs > 1:
+                current_lr = min_lr + 0.5 * (learning_rate - min_lr) * (
+                    1.0 + math.cos(math.pi * (epoch - 1) / (epochs - 1))
+                )
+            else:
+                current_lr = learning_rate
+
             rng.shuffle(indices)
             epoch_loss_sum = 0.0
 
@@ -319,7 +342,7 @@ class CpuMlp:
                         self.m_b[l][o] = beta1 * self.m_b[l][o] + (1.0 - beta1) * gb
                         self.v_b[l][o] = beta2 * self.v_b[l][o] + (1.0 - beta2) * gb * gb
                         self.biases[l][o] -= (
-                            learning_rate
+                            current_lr
                             * (self.m_b[l][o] / bc1)
                             / (math.sqrt(self.v_b[l][o] / bc2) + eps)
                         )
@@ -333,7 +356,7 @@ class CpuMlp:
                             mw_row[i] = beta1 * mw_row[i] + (1.0 - beta1) * gw
                             vw_row[i] = beta2 * vw_row[i] + (1.0 - beta2) * gw * gw
                             w_row[i] -= (
-                                learning_rate
+                                current_lr
                                 * (mw_row[i] / bc1)
                                 / (math.sqrt(vw_row[i] / bc2) + eps)
                             )

@@ -1,12 +1,22 @@
-import { buildDatasetBundle, buildPoisonedPacket } from './datasets';
+import {
+  buildCompositeBenchmark,
+  buildDatasetBundle,
+  buildNoisyCandidateSamples,
+  buildPoisonedPacket,
+} from './datasets';
 import { ExpertNetwork } from './expert';
 import {
+  CandidateRouteScore,
+  CompositionReport,
   ConnectionEdge,
   DatasetBundle,
+  DynamicRouteDecision,
   EpochMetric,
+  ExpertContribution,
   ExpertSummary,
   KnowledgePacket,
   MnsConfig,
+  RegimeBreakdown,
   Sample,
   TransferReport,
   UnlabeledInput,
@@ -16,7 +26,7 @@ export const DEFAULT_MNS_CONFIG: MnsConfig = {
   taskLabel: 'multiply',
   seed: 202603,
   teacherEpochs: 75,
-  studentTransferEpochs: 55,
+  studentTransferEpochs: 60,
   replayEnabled: true,
   replayRatio: 0.3,
   maxForgettingRatio: 0.6,
@@ -24,6 +34,8 @@ export const DEFAULT_MNS_CONFIG: MnsConfig = {
   minImprovementRatio: 0.1,
   maxHops: 3,
   emaAlpha: 0.35,
+  pruneThreshold: 0.25,
+  lrDecay: 'cosine',
 };
 
 export interface BaselineTrainingSummary {
@@ -43,6 +55,8 @@ export class CentralOrchestrator {
   private edges: Map<string, ConnectionEdge> = new Map();
   private packets: KnowledgePacket[] = [];
   private reports: TransferReport[] = [];
+  private routeDecisions: DynamicRouteDecision[] = [];
+  private lastComposition: CompositionReport | null = null;
   private baselineTrained = false;
   private baselineSummary: BaselineTrainingSummary | null = null;
 
@@ -57,6 +71,8 @@ export class CentralOrchestrator {
     this.edges.clear();
     this.packets = [];
     this.reports = [];
+    this.routeDecisions = [];
+    this.lastComposition = null;
     this.baselineTrained = false;
     this.baselineSummary = null;
 
@@ -127,6 +143,9 @@ export class CentralOrchestrator {
         from,
         to,
         weight: initialWeight,
+        active: true,
+        avgUtility: initialWeight,
+        prunedReason: null,
         transfersAttempted: 0,
         transfersAccepted: 0,
         transfersRolledBack: 0,
@@ -144,6 +163,10 @@ export class CentralOrchestrator {
     return expert;
   }
 
+  public hasExpert(expertId: string): boolean {
+    return this.experts.has(expertId);
+  }
+
   public isBaselineTrained(): boolean {
     return this.baselineTrained;
   }
@@ -152,38 +175,46 @@ export class CentralOrchestrator {
     return this.baselineSummary;
   }
 
-  /**
-   * Trains Teacher A on full task dataset, and initializes Students B & C
-   * on their respective protected legacy tasks plus sparse local warm-start samples.
-   */
   public trainBaselines(): BaselineTrainingSummary {
     const startMs = performance.now();
     const expertA = this.getExpert('network_A');
     const expertB = this.getExpert('network_B');
     const expertC = this.getExpert('network_C');
 
-    // Train Teacher A on full target task
     const teacherCurve = expertA.trainLocal(
       this.datasets.teacherTrain,
       this.config.teacherEpochs,
       0.015,
       this.config.seed + 11,
-      this.datasets.independentHoldout
+      this.datasets.independentHoldout,
+      this.config.lrDecay
     );
 
-    // Train Student B on its legacy old task + sparse warm-start samples
     const bBaselineData: Sample[] = [
       ...this.datasets.studentBOldTrain,
       ...this.datasets.studentBWarmStart,
     ];
-    expertB.trainLocal(bBaselineData, 50, 0.014, this.config.seed + 22);
+    expertB.trainLocal(
+      bBaselineData,
+      50,
+      0.014,
+      this.config.seed + 22,
+      undefined,
+      this.config.lrDecay
+    );
 
-    // Train Student C on its legacy old task + sparse warm-start samples
     const cBaselineData: Sample[] = [
       ...this.datasets.studentCOldTrain,
       ...this.datasets.studentCWarmStart,
     ];
-    expertC.trainLocal(cBaselineData, 50, 0.014, this.config.seed + 33);
+    expertC.trainLocal(
+      cBaselineData,
+      50,
+      0.014,
+      this.config.seed + 33,
+      undefined,
+      this.config.lrDecay
+    );
 
     const summary: BaselineTrainingSummary = {
       teacherCurve,
@@ -217,7 +248,7 @@ export class CentralOrchestrator {
       reward = Math.max(0.2, Math.min(1.0, report.newTaskImprovementPct / 100));
     } else if (report.outcome === 'ROLLED_BACK') {
       edge.transfersRolledBack += 1;
-      reward = 0.05;
+      reward = 0.02;
     } else {
       edge.transfersRejected += 1;
       reward = 0.0;
@@ -225,12 +256,24 @@ export class CentralOrchestrator {
 
     const alpha = this.config.emaAlpha;
     edge.weight = Number(((1 - alpha) * edge.weight + alpha * reward).toFixed(4));
+    edge.avgUtility = Number(
+      (
+        (edge.avgUtility * (edge.transfersAttempted - 1) + reward) /
+        edge.transfersAttempted
+      ).toFixed(4)
+    );
     edge.lastUpdated = new Date().toISOString();
+
+    if (
+      edge.transfersAttempted >= 1 &&
+      report.outcome !== 'ACCEPTED' &&
+      edge.weight < this.config.pruneThreshold
+    ) {
+      edge.active = false;
+      edge.prunedReason = `边权 ${edge.weight.toFixed(3)} 低于剪枝阈值 ${this.config.pruneThreshold.toFixed(2)}（${report.outcome}）`;
+    }
   }
 
-  /**
-   * Executes a single controlled knowledge transfer hop from sourceExpertId -> targetExpertId.
-   */
   public transferKnowledge(params: {
     sourceExpertId: string;
     targetExpertId: string;
@@ -262,6 +305,7 @@ export class CentralOrchestrator {
       maxForgettingRatio: this.config.maxForgettingRatio,
       forgettingAbsTolerance: this.config.forgettingAbsTolerance,
       minImprovementRatio: this.config.minImprovementRatio,
+      lrDecay: this.config.lrDecay,
       seed: this.config.seed + this.reports.length * 19 + 77,
     });
 
@@ -271,11 +315,6 @@ export class CentralOrchestrator {
     return { packet, report };
   }
 
-  /**
-   * Controlled Multi-Hop Propagation: A -> B -> C.
-   * B must first validate & accept P1 before independently querying its own
-   * updated parameters and repackaging P2 with continuous provenanceChain.
-   */
   public runMultiHopPropagation(): {
     hop1: { packet: KnowledgePacket; report: TransferReport };
     hop2: { packet: KnowledgePacket; report: TransferReport } | null;
@@ -305,10 +344,6 @@ export class CentralOrchestrator {
     return { hop1, hop2 };
   }
 
-  /**
-   * Injects a poisoned packet from an external or degraded source to verify
-   * MNS 0.3 automatic snapshot rollback without corrupting student weights.
-   */
   public injectPoisonedTransfer(targetExpertId = 'network_B'): {
     packet: KnowledgePacket;
     report: TransferReport;
@@ -330,8 +365,252 @@ export class CentralOrchestrator {
     });
   }
 
+  /**
+   * MNS 0.4 Dynamic Communication & Edge Pruning:
+   * Registers an uncalibrated/noisy candidate expert network_D -> network_C (initial w=0.32),
+   * evaluates candidate routes, prunes low-utility degraded links (< pruneThreshold),
+   * and dynamically routes to the highest-utility active teacher without hardcoding A->B->C.
+   */
+  public registerDynamicCandidateAndRoute(targetExpertId = 'network_C'): DynamicRouteDecision {
+    if (!this.baselineTrained) {
+      this.trainBaselines();
+    }
+
+    if (!this.experts.has('network_D')) {
+      const noisyD = new ExpertNetwork({
+        expertId: 'network_D',
+        role: 'candidate_unreliable',
+        primaryTask: this.config.taskLabel,
+        oldTask: null,
+        layerSizes: [2, 32, 32, 1],
+        seed: this.config.seed + 404,
+      });
+      const noisySamples = buildNoisyCandidateSamples(this.config.taskLabel, this.config.seed);
+      noisyD.trainLocal(noisySamples, 30, 0.014, this.config.seed + 44, undefined, this.config.lrDecay);
+      this.experts.set('network_D', noisyD);
+    }
+
+    // Ensure candidate edges exist
+    this.registerEdge('network_D', targetExpertId, 0.32);
+    this.registerEdge('network_A', targetExpertId, 0.48);
+
+    const prunedEdges: string[] = [];
+
+    // Probe unproven candidate network_D -> target if still active
+    const dEdge = this.edges.get(this.edgeKey('network_D', targetExpertId));
+    if (dEdge && dEdge.active && dEdge.transfersAttempted === 0) {
+      const probe = this.transferKnowledge({
+        sourceExpertId: 'network_D',
+        targetExpertId,
+        queryInputs: this.datasets.transferQueryBC,
+      });
+      if (probe.report.outcome !== 'ACCEPTED' && !dEdge.active) {
+        prunedEdges.push(`network_D->${targetExpertId}`);
+      }
+    }
+
+    // Score remaining active incoming edges to targetExpertId
+    const incoming = Array.from(this.edges.values()).filter((e) => e.to === targetExpertId);
+    const candidateScores: CandidateRouteScore[] = incoming.map((edge) => {
+      const reliability =
+        edge.transfersAttempted === 0
+          ? 0.85
+          : (edge.transfersAccepted + 0.5) / (edge.transfersAttempted + 1);
+      const score = edge.active ? Number((edge.weight * reliability).toFixed(4)) : 0;
+      return {
+        sourceId: edge.from,
+        edgeWeight: edge.weight,
+        avgUtility: edge.avgUtility,
+        score,
+        active: edge.active,
+        prunedReason: edge.prunedReason,
+      };
+    });
+
+    candidateScores.sort((a, b) => b.score - a.score);
+    const winner = candidateScores.find((c) => c.active);
+    const selectedSourceId = winner ? winner.sourceId : 'network_A';
+
+    // Find parent packet if routing through relay B
+    const latestPacketForB = [...this.packets]
+      .reverse()
+      .find((p) => p.targetExpertId === selectedSourceId);
+
+    const transferRes = this.transferKnowledge({
+      sourceExpertId: selectedSourceId,
+      targetExpertId,
+      queryInputs: this.datasets.transferQueryBC,
+      parentPacket: latestPacketForB ?? null,
+    });
+
+    const decision: DynamicRouteDecision = {
+      timestamp: new Date().toISOString(),
+      targetExpertId,
+      selectedSourceId,
+      outcome: transferRes.report.outcome,
+      prunedEdges,
+      candidateScores,
+      summary: `已剪枝低效边 [${prunedEdges.length > 0 ? prunedEdges.join(', ') : '无新增'}]，动态选择最优教师 ${selectedSourceId} → ${targetExpertId}（结果：${transferRes.report.outcome}）`,
+    };
+    this.routeDecisions.push(decision);
+    return decision;
+  }
+
+  /**
+   * MNS 0.4 Automatic Expert Composition & Collaboration Gain Evaluation:
+   * Calibrates competence gating weights on a small calibration split (never touching holdout),
+   * then evaluates Best Single Expert vs Automatically Composed Multi-Expert System
+   * on the disjoint 900-sample multi-domain holdout benchmark.
+   */
+  public evaluateCollaborationComposition(): CompositionReport {
+    if (!this.baselineTrained) {
+      this.trainBaselines();
+    }
+
+    const benchmark = buildCompositeBenchmark(this.config.taskLabel, this.config.seed);
+    const activeExperts = ['network_A', 'network_B', 'network_C'].filter((id) =>
+      this.experts.has(id)
+    );
+
+    // Partition calibration samples into 3 spatial clusters by x1 coordinate quantiles/regions
+    // learned purely from calibration input distribution (no expert names hardcoded).
+    const calClusters: Array<{ centroid: [number, number]; samples: Sample[] }> = [
+      { centroid: [0, 0], samples: [] },
+      { centroid: [0, 0], samples: [] },
+      { centroid: [0, 0], samples: [] },
+    ];
+    const sortedCal = [...benchmark.calibration].sort((a, b) => a.x[0] - b.x[0]);
+    const chunkSize = Math.ceil(sortedCal.length / 3);
+    for (let c = 0; c < 3; c++) {
+      const slice = sortedCal.slice(c * chunkSize, (c + 1) * chunkSize);
+      calClusters[c].samples = slice;
+      if (slice.length > 0) {
+        const meanX1 = slice.reduce((acc, s) => acc + s.x[0], 0) / slice.length;
+        const meanX2 = slice.reduce((acc, s) => acc + s.x[1], 0) / slice.length;
+        calClusters[c].centroid = [meanX1, meanX2];
+      }
+    }
+
+    // Compute competence softmax gating weights per cluster purely from calibration MSE
+    const temperature = 0.04;
+    const clusterGatingWeights: number[][] = calClusters.map((cluster) => {
+      const mses = activeExperts.map((id) => this.getExpert(id).evaluateMse(cluster.samples));
+      const minMse = Math.min(...mses);
+      const exps = mses.map((m) => Math.exp(-(m - minMse) / temperature));
+      const sumExp = exps.reduce((a, b) => a + b, 0);
+      return exps.map((v) => v / Math.max(1e-12, sumExp));
+    });
+
+    const assignCluster = (x: [number, number]): number => {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let c = 0; c < calClusters.length; c++) {
+        const dx = x[0] - calClusters[c].centroid[0];
+        const dy = x[1] - calClusters[c].centroid[1];
+        const dist = dx * dx + dy * dy;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = c;
+        }
+      }
+      return bestIdx;
+    };
+
+    // Single expert holdout MSE on full composite holdout
+    const singleMses = activeExperts.map((id) => ({
+      id,
+      mse: this.getExpert(id).evaluateMse(benchmark.holdout),
+    }));
+    singleMses.sort((a, b) => a.mse - b.mse);
+    const bestSingleExpertId = singleMses[0].id;
+    const bestSingleMse = singleMses[0].mse;
+
+    // Evaluate Composed Multi-Expert predictions on disjoint holdout
+    let totalComposedSqErr = 0;
+    const weightSums = new Array<number>(activeExperts.length).fill(0);
+
+    for (const s of benchmark.holdout) {
+      const cIdx = assignCluster(s.x);
+      const weights = clusterGatingWeights[cIdx];
+      let yComposed = 0;
+      for (let i = 0; i < activeExperts.length; i++) {
+        yComposed += weights[i] * this.getExpert(activeExperts[i]).predict(s.x);
+        weightSums[i] += weights[i];
+      }
+      const err = yComposed - s.y;
+      totalComposedSqErr += err * err;
+    }
+
+    const composedMse = totalComposedSqErr / benchmark.holdout.length;
+    const collaborationGainPct =
+      bestSingleMse > 0 ? ((bestSingleMse - composedMse) / bestSingleMse) * 100 : 0;
+
+    // Regime breakdown
+    const regimeBreakdown: RegimeBreakdown[] = benchmark.regimes.map((reg) => {
+      let regSqErr = 0;
+      const regWeightSums = new Array<number>(activeExperts.length).fill(0);
+      for (const s of reg.samples) {
+        const cIdx = assignCluster(s.x);
+        const weights = clusterGatingWeights[cIdx];
+        let yComp = 0;
+        for (let i = 0; i < activeExperts.length; i++) {
+          yComp += weights[i] * this.getExpert(activeExperts[i]).predict(s.x);
+          regWeightSums[i] += weights[i];
+        }
+        const err = yComp - s.y;
+        regSqErr += err * err;
+      }
+
+      let maxExpertIdx = 0;
+      for (let i = 1; i < regWeightSums.length; i++) {
+        if (regWeightSums[i] > regWeightSums[maxExpertIdx]) maxExpertIdx = i;
+      }
+      const regSingleBest = Math.min(
+        ...activeExperts.map((id) => this.getExpert(id).evaluateMse(reg.samples))
+      );
+
+      return {
+        regimeLabel: reg.label,
+        assignedExpertId: activeExperts[maxExpertIdx],
+        assignedWeight: regWeightSums[maxExpertIdx] / Math.max(1, reg.samples.length),
+        composedMse: regSqErr / Math.max(1, reg.samples.length),
+        bestSingleMse: regSingleBest,
+        sampleCount: reg.samples.length,
+      };
+    });
+
+    const contributions: ExpertContribution[] = activeExperts.map((id, i) => ({
+      expertId: id,
+      singleHoldoutMse: this.getExpert(id).evaluateMse(benchmark.holdout),
+      avgGatingWeight: weightSums[i] / benchmark.holdout.length,
+      dominantRegimes: regimeBreakdown.filter((r) => r.assignedExpertId === id).length,
+    }));
+
+    const report: CompositionReport = {
+      timestamp: new Date().toISOString(),
+      evaluationSamples: benchmark.holdout.length,
+      bestSingleExpertId,
+      bestSingleMse,
+      composedMse,
+      collaborationGainPct,
+      positiveGain: composedMse < bestSingleMse,
+      contributions,
+      regimeBreakdown,
+    };
+    this.lastComposition = report;
+    return report;
+  }
+
+  public getRouteDecisions(): DynamicRouteDecision[] {
+    return [...this.routeDecisions];
+  }
+
+  public getLastCompositionReport(): CompositionReport | null {
+    return this.lastComposition;
+  }
+
   public getExpertSummaries(): ExpertSummary[] {
-    return ['network_A', 'network_B', 'network_C'].map((id) => {
+    return Array.from(this.experts.keys()).map((id) => {
       const expert = this.getExpert(id);
       return expert.getSummary(
         this.datasets.independentHoldout,
@@ -356,11 +635,10 @@ export class CentralOrchestrator {
     return [...this.reports];
   }
 
-  /**
-   * Samples predicted vs ground-truth points on the independent holdout set
-   * for visualization in the parity plot.
-   */
-  public getHoldoutParitySample(expertId: string, limit = 160): Array<{ actual: number; predicted: number }> {
+  public getHoldoutParitySample(
+    expertId: string,
+    limit = 160
+  ): Array<{ actual: number; predicted: number }> {
     const expert = this.getExpert(expertId);
     const holdout = this.datasets.independentHoldout;
     const step = Math.max(1, Math.floor(holdout.length / limit));

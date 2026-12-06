@@ -97,6 +97,9 @@ export interface ConnectionEdge {
   from: string;
   to: string;
   weight: number;
+  active: boolean;
+  avgUtility: number;
+  prunedReason: string | null;
   transfersAttempted: number;
   transfersAccepted: number;
   transfersRolledBack: number;
@@ -106,7 +109,7 @@ export interface ConnectionEdge {
 
 export interface ExpertSummary {
   expertId: string;
-  role: 'teacher' | 'student_relay' | 'student_leaf';
+  role: 'teacher' | 'student_relay' | 'student_leaf' | 'candidate_unreliable';
   modelVersion: string;
   architecture: string;
   parameterCount: number;
@@ -158,6 +161,55 @@ export interface MnsConfig {
   minImprovementRatio: number;
   maxHops: number;
   emaAlpha: number;
+  pruneThreshold: number;
+  lrDecay: 'cosine' | 'constant';
+}
+
+export interface CandidateRouteScore {
+  sourceId: string;
+  edgeWeight: number;
+  avgUtility: number;
+  score: number;
+  active: boolean;
+  prunedReason: string | null;
+}
+
+export interface DynamicRouteDecision {
+  timestamp: string;
+  targetExpertId: string;
+  selectedSourceId: string;
+  outcome: TransferOutcome;
+  prunedEdges: string[];
+  candidateScores: CandidateRouteScore[];
+  summary: string;
+}
+
+export interface ExpertContribution {
+  expertId: string;
+  singleHoldoutMse: number;
+  avgGatingWeight: number;
+  dominantRegimes: number;
+}
+
+export interface RegimeBreakdown {
+  regimeLabel: string;
+  assignedExpertId: string;
+  assignedWeight: number;
+  composedMse: number;
+  bestSingleMse: number;
+  sampleCount: number;
+}
+
+export interface CompositionReport {
+  timestamp: string;
+  evaluationSamples: number;
+  bestSingleExpertId: string;
+  bestSingleMse: number;
+  composedMse: number;
+  collaborationGainPct: number;
+  positiveGain: boolean;
+  contributions: ExpertContribution[];
+  regimeBreakdown: RegimeBreakdown[];
 }
 
 export interface TestCaseResult {

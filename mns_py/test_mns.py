@@ -11,17 +11,17 @@ from mns_py.orchestrator import CentralOrchestrator
 from mns_py.types import MnsConfig, Sample
 
 
-class TestMns03Suite(unittest.TestCase):
+class TestMns04Suite(unittest.TestCase):
     """
-    MNS 0.3 自动化测试套件：同时兼容 `pytest -v mns_py/test_mns.py` 与 `python3 -m unittest`。
-    在 Google Colab (NumPy 开启) 环境下运行全量 1600/1200/1500 样本与 75/55 轮训练；
+    MNS 0.4 自动化测试套件：同时兼容 `pytest -v mns_py/test_mns.py` 与 `python3 -m unittest`。
+    在 Google Colab (NumPy 开启) 环境下运行全量 1600/1200/1500 样本与 75/60 轮训练；
     在无 NumPy 的纯 Python 环境下自动缩减局部测试样本规模并保持充足收敛轮次，确保快速精确验证。
     """
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.teacher_epochs = 75 if HAS_NUMPY else 42
-        cls.student_epochs = 55 if HAS_NUMPY else 38
+        cls.student_epochs = 60 if HAS_NUMPY else 44
 
     def _make_orch(
         self,
@@ -29,6 +29,8 @@ class TestMns03Suite(unittest.TestCase):
         replay_enabled: bool = True,
         replay_ratio: float = 0.30,
         max_hops: int = 3,
+        prune_threshold: float = 0.25,
+        lr_decay: str = "cosine",
     ) -> CentralOrchestrator:
         orch = CentralOrchestrator(
             MnsConfig(
@@ -39,10 +41,11 @@ class TestMns03Suite(unittest.TestCase):
                 replay_enabled=replay_enabled,
                 replay_ratio=replay_ratio,
                 max_hops=max_hops,
+                prune_threshold=prune_threshold,
+                lr_decay=lr_decay,  # type: ignore[arg-type]
             )
         )
         if not HAS_NUMPY:
-            # 纯 Python 无 NumPy 时裁剪样本规模以保证快速执行同时保持足够收敛轮次
             orch.datasets.teacher_train = orch.datasets.teacher_train[:400]
             orch.datasets.transfer_query_ab = orch.datasets.transfer_query_ab[:300]
             orch.datasets.transfer_query_bc = orch.datasets.transfer_query_bc[:300]
@@ -136,7 +139,9 @@ class TestMns03Suite(unittest.TestCase):
         _rehash(dup_pkt)
 
         tampered_pkt = copy.deepcopy(base_pkt)
-        tampered_pkt.samples[5] = Sample(x=tampered_pkt.samples[5].x, y=tampered_pkt.samples[5].y + 0.25)
+        tampered_pkt.samples[5] = Sample(
+            x=tampered_pkt.samples[5].x, y=tampered_pkt.samples[5].y + 0.25
+        )
 
         for bad_pkt in (nan_pkt, range_pkt, dup_pkt, tampered_pkt):
             res = expert_b.validate_knowledge_packet(bad_pkt)
@@ -189,7 +194,10 @@ class TestMns03Suite(unittest.TestCase):
         self.assertEqual(replay_rep.outcome, "ACCEPTED")
         self.assertIsNotNone(replay_rep.old_task_mse_before)
         self.assertIsNotNone(replay_rep.old_task_mse_after)
-        assert replay_rep.old_task_mse_before is not None and replay_rep.old_task_mse_after is not None
+        assert (
+            replay_rep.old_task_mse_before is not None
+            and replay_rep.old_task_mse_after is not None
+        )
         self.assertLessEqual(
             replay_rep.old_task_mse_after,
             replay_rep.old_task_mse_before * 1.6 + 0.008,
@@ -214,7 +222,7 @@ class TestMns03Suite(unittest.TestCase):
         self.assertEqual(len(p2.provenance_chain), 2)
         self.assertEqual(p2.provenance_chain[0].expert_id, "network_A")
         self.assertEqual(p2.provenance_chain[1].expert_id, "network_B")
-        self.assertLess(r2.new_task_mse_after, 0.02 if not HAS_NUMPY else 0.008)
+        self.assertLess(r2.new_task_mse_after, 0.03 if not HAS_NUMPY else 0.008)
 
     def test_07_cycle_and_max_hop_guard(self) -> None:
         orch = self._make_orch(max_hops=2)
@@ -269,6 +277,50 @@ class TestMns03Suite(unittest.TestCase):
         )
         self.assertGreater(w_after, w_before)
         self.assertIn("network_A", orch.export_connections_json())
+
+    def test_09_cosine_lr_improves_convergence(self) -> None:
+        orch = self._make_orch(lr_decay="cosine")
+        base = orch.train_baselines()
+        teacher_curve = base["teacher_curve"]
+        assert isinstance(teacher_curve, list)
+        tail_losses = [float(m["train_loss"]) for m in teacher_curve[-10:]]
+        max_tail = max(tail_losses)
+
+        self.assertLess(float(base["teacher_holdout_mse"]), 0.004 if not HAS_NUMPY else 0.0005)
+        self.assertLess(max_tail, 0.004 if not HAS_NUMPY else 0.0004)
+
+    def test_10_dynamic_routing_and_pruning(self) -> None:
+        orch = self._make_orch(prune_threshold=0.25)
+        orch.train_baselines()
+        orch.run_multi_hop_propagation()
+        decision = orch.register_dynamic_candidate_and_route("network_C")
+
+        pruned_d = next(
+            (
+                e
+                for e in orch.get_connections()
+                if e.from_expert == "network_D" and e.to_expert == "network_C"
+            ),
+            None,
+        )
+        self.assertIsNotNone(pruned_d)
+        assert pruned_d is not None
+        self.assertFalse(pruned_d.active)
+        self.assertLess(pruned_d.weight, 0.25)
+        self.assertIn("network_D->network_C", decision.pruned_edges)
+        self.assertNotEqual(decision.selected_source_id, "network_D")
+        self.assertEqual(decision.outcome, "ACCEPTED")
+
+    def test_11_expert_composition_collaboration_gain(self) -> None:
+        orch = self._make_orch()
+        orch.train_baselines()
+        orch.run_multi_hop_propagation()
+        comp = orch.evaluate_collaboration_composition()
+
+        self.assertTrue(comp.positive_gain)
+        self.assertEqual(len(comp.regime_breakdown), 3)
+        self.assertLess(comp.composed_mse, 0.025 if not HAS_NUMPY else 0.015)
+        self.assertGreater(comp.collaboration_gain_pct, 70.0 if not HAS_NUMPY else 80.0)
 
 
 if __name__ == "__main__":

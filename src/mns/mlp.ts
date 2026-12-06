@@ -25,6 +25,7 @@ export interface TrainOptions {
   epochs: number;
   batchSize?: number;
   learningRate?: number;
+  lrDecay?: 'cosine' | 'constant';
   seed?: number;
   onEvaluateEpoch?: (epoch: number, trainLoss: number) => { newTaskMse?: number; oldTaskMse?: number } | void;
 }
@@ -184,7 +185,8 @@ export class CpuMlp {
     if (samples.length === 0) return [];
     const epochs = options.epochs;
     const batchSize = Math.min(options.batchSize ?? 64, samples.length);
-    const lr = options.learningRate ?? 0.012;
+    const baseLr = options.learningRate ?? 0.012;
+    const lrDecay = options.lrDecay ?? 'cosine';
     const rng = createSeededRng(options.seed ?? 1001);
 
     const numLayers = this.weights.length;
@@ -201,6 +203,12 @@ export class CpuMlp {
     const curve: EpochMetric[] = [];
 
     for (let epoch = 1; epoch <= epochs; epoch++) {
+      const lr =
+        lrDecay === 'cosine' && epochs > 1
+          ? baseLr * 0.12 +
+            0.5 * (baseLr - baseLr * 0.12) * (1 + Math.cos((Math.PI * (epoch - 1)) / (epochs - 1)))
+          : baseLr;
+
       // Deterministic Fisher-Yates shuffle
       for (let i = indices.length - 1; i > 0; i--) {
         const j = Math.floor(rng() * (i + 1));

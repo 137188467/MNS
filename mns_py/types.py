@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import List, Literal, Optional, Tuple
 
 TaskId = Literal["multiply", "quadratic_mix", "sin_cos_wave"]
 OldTaskId = Literal["linear_affine", "radial_norm"]
 TransferOutcome = Literal["ACCEPTED", "REJECTED_VALIDATION", "ROLLED_BACK"]
+LrDecayMode = Literal["cosine", "constant"]
 
 
 @dataclass
@@ -107,11 +108,66 @@ class ConnectionEdge:
     from_expert: str
     to_expert: str
     weight: float
+    active: bool = True
+    avg_utility: float = 0.5
+    pruned_reason: Optional[str] = None
     transfers_attempted: int = 0
     transfers_accepted: int = 0
     transfers_rolled_back: int = 0
     transfers_rejected: int = 0
     last_updated: str = ""
+
+
+@dataclass
+class CandidateRouteScore:
+    source_id: str
+    edge_weight: float
+    avg_utility: float
+    score: float
+    active: bool
+    pruned_reason: Optional[str] = None
+
+
+@dataclass
+class DynamicRouteDecision:
+    timestamp: str
+    target_expert_id: str
+    selected_source_id: str
+    outcome: TransferOutcome
+    pruned_edges: List[str]
+    candidate_scores: List[CandidateRouteScore]
+    summary: str
+
+
+@dataclass
+class ExpertContribution:
+    expert_id: str
+    single_holdout_mse: float
+    avg_gating_weight: float
+    dominant_regimes: int
+
+
+@dataclass
+class RegimeBreakdown:
+    regime_label: str
+    assigned_expert_id: str
+    assigned_weight: float
+    composed_mse: float
+    best_single_mse: float
+    sample_count: int
+
+
+@dataclass
+class CompositionReport:
+    timestamp: str
+    evaluation_samples: int
+    best_single_expert_id: str
+    best_single_mse: float
+    composed_mse: float
+    collaboration_gain_pct: float
+    positive_gain: bool
+    contributions: List[ExpertContribution]
+    regime_breakdown: List[RegimeBreakdown]
 
 
 @dataclass
@@ -134,7 +190,7 @@ class DatasetBundle:
 class MnsConfig:
     task_label: TaskId = "multiply"
     seed: int = 202603
-    teacher_epochs: int = 80
+    teacher_epochs: int = 75
     student_transfer_epochs: int = 60
     replay_enabled: bool = True
     replay_ratio: float = 0.30
@@ -143,3 +199,5 @@ class MnsConfig:
     min_improvement_ratio: float = 0.10
     max_hops: int = 3
     ema_alpha: float = 0.35
+    prune_threshold: float = 0.25
+    lr_decay: LrDecayMode = "cosine"

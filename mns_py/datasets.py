@@ -187,3 +187,50 @@ def build_poisoned_packet(
         samples=samples,
         checksum=checksum,
     )
+
+
+class CompositeBenchmark:
+    def __init__(
+        self,
+        calibration: List[Sample],
+        holdout: List[Sample],
+        regimes: List[Tuple[str, List[Sample]]],
+    ) -> None:
+        self.calibration = calibration
+        self.holdout = holdout
+        self.regimes = regimes
+
+
+def build_composite_benchmark(
+    task_label: TaskId = "multiply", base_seed: int = 202603
+) -> CompositeBenchmark:
+    cal_shared = _generate_task_samples(task_label, 60, base_seed + 501)
+    cal_b_old = _generate_old_task_samples("linear_affine", 60, base_seed + 502)
+    cal_c_old = _generate_old_task_samples("radial_norm", 60, base_seed + 503)
+
+    hold_shared = _generate_task_samples(task_label, 300, base_seed + 601)
+    hold_b_old = _generate_old_task_samples("linear_affine", 300, base_seed + 602)
+    hold_c_old = _generate_old_task_samples("radial_norm", 300, base_seed + 603)
+
+    return CompositeBenchmark(
+        calibration=[*cal_shared, *cal_b_old, *cal_c_old],
+        holdout=[*hold_shared, *hold_b_old, *hold_c_old],
+        regimes=[
+            (f"主任务域 ({task_label})", hold_shared),
+            ("左区仿射域 (linear_affine)", hold_b_old),
+            ("右区二次域 (radial_norm)", hold_c_old),
+        ],
+    )
+
+
+def build_noisy_candidate_samples(
+    task_label: TaskId = "multiply", base_seed: int = 202603
+) -> List[Sample]:
+    rng = random.Random(base_seed + 701)
+    samples: List[Sample] = []
+    for _ in range(400):
+        x = (-1.0 + rng.random() * 2.0, -1.0 + rng.random() * 2.0)
+        noisy_y = -0.8 * evaluate_target_task(task_label, x) + (rng.random() - 0.5) * 0.9
+        samples.append(Sample(x=x, y=noisy_y))
+    return samples
+

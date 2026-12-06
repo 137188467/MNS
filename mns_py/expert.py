@@ -77,6 +77,7 @@ class ExpertNetwork:
         learning_rate: float = 0.014,
         seed: int = 1001,
         holdout_for_curve: Optional[Sequence[Sample]] = None,
+        lr_decay: str = "cosine",
     ) -> List[EpochMetric]:
         def _eval_cb(epoch: int, _loss: float) -> Optional[Dict[str, float]]:
             if holdout_for_curve and (epoch == 1 or epoch == epochs or epoch % 10 == 0):
@@ -90,6 +91,7 @@ class ExpertNetwork:
             learning_rate=learning_rate,
             seed=seed,
             on_evaluate_epoch=_eval_cb if holdout_for_curve else None,
+            lr_decay=lr_decay,
         )
 
     def predict(self, x: Tuple[float, float]) -> float:
@@ -356,6 +358,7 @@ class ExpertNetwork:
         max_forgetting_ratio: float,
         forgetting_abs_tolerance: float,
         min_improvement_ratio: float,
+        lr_decay: str = "cosine",
         seed: int = 4242,
     ) -> TransferReport:
         t0 = time.perf_counter()
@@ -429,6 +432,7 @@ class ExpertNetwork:
             learning_rate=0.012,
             seed=seed + 7,
             on_evaluate_epoch=_eval_cb,
+            lr_decay=lr_decay,
         )
 
         # 4. 独立留出集重评估

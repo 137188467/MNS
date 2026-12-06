@@ -8,7 +8,9 @@ import { TASK_METADATA } from './mns/datasets';
 import { BaselineTrainingSummary, CentralOrchestrator, DEFAULT_MNS_CONFIG } from './mns/orchestrator';
 import { runMnsAutomatedTestsAsync } from './mns/testSuite';
 import {
+  CompositionReport,
   ConnectionEdge,
+  DynamicRouteDecision,
   ExpertSummary,
   KnowledgePacket,
   MnsConfig,
@@ -24,6 +26,8 @@ interface SnapshotState {
   edges: ConnectionEdge[];
   packets: KnowledgePacket[];
   reports: TransferReport[];
+  routeDecisions: DynamicRouteDecision[];
+  composition: CompositionReport | null;
   baseline: BaselineTrainingSummary | null;
   baselineTrained: boolean;
 }
@@ -34,6 +38,8 @@ function readOrchestratorState(orch: CentralOrchestrator): SnapshotState {
     edges: orch.getConnections(),
     packets: orch.getPackets(),
     reports: orch.getReports(),
+    routeDecisions: orch.getRouteDecisions(),
+    composition: orch.getLastCompositionReport(),
     baseline: orch.getBaselineSummary(),
     baselineTrained: orch.isBaselineTrained(),
   };
@@ -43,8 +49,8 @@ export default function App() {
   const orchRef = useRef<CentralOrchestrator>(
     new CentralOrchestrator({
       ...DEFAULT_MNS_CONFIG,
-      teacherEpochs: 65,
-      studentTransferEpochs: 50,
+      teacherEpochs: 70,
+      studentTransferEpochs: 55,
     })
   );
 
@@ -55,14 +61,14 @@ export default function App() {
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [busyLabel, setBusyLabel] = useState<string>('');
   const [lastActionNotice, setLastActionNotice] = useState<string>(
-    '已初始化 3 个参数隔离的 CPU 专家网络（2-32-32-1 MLP）及独立留出测试集。'
+    '已初始化参数隔离的 CPU 专家网络（余弦学习率调度 + MNS 0.4 动态协作路由）。'
   );
 
   const [testResults, setTestResults] = useState<TestCaseResult[]>([]);
   const [testsRunning, setTestsRunning] = useState<boolean>(false);
   const [testProgress, setTestProgress] = useState<{ current: number; total: number }>({
     current: 0,
-    total: 8,
+    total: 11,
   });
 
   const syncFromOrch = useCallback(() => {
@@ -82,12 +88,15 @@ export default function App() {
       await yieldFrame();
       const { hop1, hop2 } = orchRef.current.runMultiHopPropagation();
       syncFromOrch();
+      await yieldFrame();
+      const comp = orchRef.current.evaluateCollaborationComposition();
+      syncFromOrch();
 
       const bReport = hop1.report;
       const cReport = hop2?.report;
       if (bReport.outcome === 'ACCEPTED' && cReport?.outcome === 'ACCEPTED') {
         setLastActionNotice(
-          `流水线完成（耗时 ${base.durationMs + bReport.durationMs + cReport.durationMs} ms）· 学生 B MSE ${bReport.newTaskMseBefore.toFixed(5)} -> ${bReport.newTaskMseAfter.toFixed(5)} · 学生 C MSE ${cReport.newTaskMseBefore.toFixed(5)} -> ${cReport.newTaskMseAfter.toFixed(5)}`
+          `流水线完成（${base.durationMs + bReport.durationMs + cReport.durationMs} ms）· B MSE ${bReport.newTaskMseAfter.toFixed(5)} · C MSE ${cReport.newTaskMseAfter.toFixed(5)} · 多专家组合净收益 +${comp.collaborationGainPct.toFixed(2)}%`
         );
       } else {
         setLastActionNotice(
@@ -210,10 +219,42 @@ export default function App() {
     }
   };
 
+  const handleDynamicRoutingAndPrune = async () => {
+    setIsBusy(true);
+    setBusyLabel('执行动态路由与剪枝...');
+    try {
+      await yieldFrame();
+      orchRef.current.updateRuntimeConfig(config);
+      const decision = orchRef.current.registerDynamicCandidateAndRoute('network_C');
+      syncFromOrch();
+      setLastActionNotice(decision.summary);
+    } finally {
+      setIsBusy(false);
+      setBusyLabel('');
+    }
+  };
+
+  const handleEvaluateComposition = async () => {
+    setIsBusy(true);
+    setBusyLabel('评估专家组合收益...');
+    try {
+      await yieldFrame();
+      orchRef.current.updateRuntimeConfig(config);
+      const comp = orchRef.current.evaluateCollaborationComposition();
+      syncFromOrch();
+      setLastActionNotice(
+        `多专家自动组合评估完成：最佳单专家 ${comp.bestSingleExpertId} (${comp.bestSingleMse.toFixed(5)}) -> 组合 (${comp.composedMse.toFixed(5)})，净协作收益 +${comp.collaborationGainPct.toFixed(2)}%`
+      );
+    } finally {
+      setIsBusy(false);
+      setBusyLabel('');
+    }
+  };
+
   const handleReset = () => {
     orchRef.current.reset(config);
     syncFromOrch();
-    setLastActionNotice('已重置全部专家参数、快照记录与 EMA 连接图权重。');
+    setLastActionNotice('已重置全部专家参数、快照记录、动态路由与 EMA 连接图权重。');
   };
 
   const handleExportGraph = () => {
@@ -222,7 +263,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `mns_0_3_connections_${config.taskLabel}.json`;
+    link.download = `mns_0_4_connections_${config.taskLabel}.json`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -230,7 +271,7 @@ export default function App() {
   const handleRunTests = async () => {
     setTestsRunning(true);
     setTestResults([]);
-    setTestProgress({ current: 0, total: 8 });
+    setTestProgress({ current: 0, total: 11 });
     try {
       await runMnsAutomatedTestsAsync((result, current, total) => {
         setTestProgress({ current, total });
@@ -251,13 +292,11 @@ export default function App() {
   const latestCReport = [...state.reports]
     .reverse()
     .find((r) => r.targetExpertId === 'network_C' && r.outcome === 'ACCEPTED');
-  const rollbackCount = state.reports.filter((r) => r.outcome === 'ROLLED_BACK').length;
 
   const parityPoints = orchRef.current.getHoldoutParitySample(selectedExpertId, 160);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* 严格三区顶栏 */}
       <header className="bg-white border-b border-slate-200 px-6 py-3.5 flex items-center justify-between gap-8">
         <a
           href="#experiment"
@@ -312,14 +351,13 @@ export default function App() {
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6">
         {activeTab === 'experiment' && (
           <div className="flex flex-col lg:flex-row gap-6 items-start">
-            {/* 左侧参数控制列 */}
             <aside className="w-full lg:w-[340px] shrink-0 bg-white border border-slate-200 rounded-lg divide-y divide-slate-200">
               <div className="p-5">
                 <h1 className="text-sm font-semibold text-slate-900">
                   01. 实验参数配置
                 </h1>
                 <p className="text-xs text-slate-500 mt-1">
-                  调整目标函数、Replay 防遗忘比例及多跳传播限制。
+                  调整目标函数、学习率衰减、Replay 混合比例及动态剪枝阈值。
                 </p>
 
                 <div className="mt-4 space-y-4 text-xs">
@@ -349,7 +387,31 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between pt-1">
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="lr-decay-toggle" className="font-medium text-slate-700">
+                      余弦学习率衰减
+                    </label>
+                    <button
+                      id="lr-decay-toggle"
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          lrDecay: prev.lrDecay === 'cosine' ? 'constant' : 'cosine',
+                        }))
+                      }
+                      className={`px-3 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap ${
+                        config.lrDecay === 'cosine'
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                      }`}
+                    >
+                      {config.lrDecay === 'cosine' ? '余弦衰减' : '恒定步长'}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between">
                     <label htmlFor="replay-toggle" className="font-medium text-slate-700">
                       Replay 混合训练
                     </label>
@@ -399,21 +461,21 @@ export default function App() {
 
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label htmlFor="max-forget" className="block font-medium text-slate-700 mb-1">
-                        最大遗忘阈值
+                      <label htmlFor="prune-thresh" className="block font-medium text-slate-700 mb-1">
+                        边权剪枝阈值
                       </label>
                       <input
-                        id="max-forget"
+                        id="prune-thresh"
                         type="number"
-                        step={0.1}
-                        min={0.1}
-                        max={2.0}
+                        step={0.05}
+                        min={0.05}
+                        max={0.6}
                         disabled={isBusy}
-                        value={config.maxForgettingRatio}
+                        value={config.pruneThreshold}
                         onChange={(e) =>
                           setConfig((prev) => ({
                             ...prev,
-                            maxForgettingRatio: Number.parseFloat(e.target.value) || 0.6,
+                            pruneThreshold: Number.parseFloat(e.target.value) || 0.25,
                           }))
                         }
                         className="w-full px-2.5 py-1.5 font-mono tabular-nums border border-slate-300 rounded-md"
@@ -443,9 +505,9 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="p-5 space-y-2.5">
+              <div className="p-5 space-y-2">
                 <h2 className="text-xs font-semibold text-slate-900 mb-2">
-                  02. 分步执行控制
+                  02. 分步与动态协作执行
                 </h2>
                 <button
                   type="button"
@@ -479,10 +541,28 @@ export default function App() {
                 <button
                   type="button"
                   disabled={isBusy}
+                  onClick={() => void handleDynamicRoutingAndPrune()}
+                  className="w-full py-2 px-3 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors text-left flex items-center justify-between"
+                >
+                  <span>4. 动态路由与噪声边剪枝 (含 D)</span>
+                  <span className="font-mono text-blue-700">MNS 0.4</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleEvaluateComposition()}
+                  className="w-full py-2 px-3 text-xs font-medium text-emerald-900 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition-colors text-left flex items-center justify-between"
+                >
+                  <span>5. 自动专家组合与协作收益评估</span>
+                  <span className="font-mono text-emerald-700">MNS 0.4</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
                   onClick={() => void handleInjectPoison()}
                   className="w-full py-2 px-3 text-xs font-medium text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md transition-colors text-left flex items-center justify-between"
                 >
-                  <span>4. 注入投毒知识包（验证回滚）</span>
+                  <span>6. 注入投毒知识包（验证回滚）</span>
                   <span className="font-mono text-amber-700">保护测试</span>
                 </button>
                 <button
@@ -498,7 +578,7 @@ export default function App() {
               <div className="p-5">
                 <div className="flex items-center justify-between mb-3">
                   <h2 className="text-xs font-semibold text-slate-900">
-                    03. EMA 连接权重持久化
+                    03. EMA 连接图与剪枝状态
                   </h2>
                   <button
                     type="button"
@@ -514,11 +594,11 @@ export default function App() {
                       key={`${edge.from}-${edge.to}`}
                       className="flex items-center justify-between py-1.5 border-b last:border-b-0 border-slate-100"
                     >
-                      <span className="text-slate-700">
+                      <span className={edge.active ? 'text-slate-700' : 'text-rose-700 line-through'}>
                         {edge.from} → {edge.to}
                       </span>
-                      <span className="text-slate-900 font-semibold">
-                        w = {edge.weight.toFixed(3)}
+                      <span className={`font-semibold ${edge.active ? 'text-slate-900' : 'text-rose-700'}`}>
+                        {edge.active ? `w=${edge.weight.toFixed(3)}` : `剪枝 (${edge.weight.toFixed(3)})`}
                       </span>
                     </div>
                   ))}
@@ -526,12 +606,11 @@ export default function App() {
               </div>
             </aside>
 
-            {/* 右侧主视图区 */}
             <div className="flex-1 min-w-0 space-y-6">
               <div className="bg-white border border-slate-200 rounded-lg px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                 <span className="text-slate-700 font-medium">{lastActionNotice}</span>
                 <span className="font-mono tabular-nums text-slate-500 whitespace-nowrap shrink-0">
-                  种子 {config.seed} · 独立留出集 1,500 条
+                  种子 {config.seed} · 留出集 1,500 条
                 </span>
               </div>
 
@@ -544,7 +623,7 @@ export default function App() {
                       : '—'}
                   </div>
                   <div className="text-xs font-mono text-slate-500 mt-1">
-                    {expertA?.modelVersion ?? 'v1.0.0'} · 1,600 条训练样本
+                    {expertA?.modelVersion ?? 'v1.0.0'} · {config.lrDecay === 'cosine' ? '余弦衰减' : '恒定步长'}
                   </div>
                 </div>
 
@@ -563,20 +642,6 @@ export default function App() {
                 </div>
 
                 <div className="p-4">
-                  <div className="text-xs text-slate-500">学生 B 旧任务 MSE</div>
-                  <div className="text-2xl font-mono tabular-nums font-semibold text-slate-900 mt-1">
-                    {expertB?.oldTaskHoldoutMse !== null && expertB?.oldTaskHoldoutMse !== undefined
-                      ? expertB.oldTaskHoldoutMse.toFixed(5)
-                      : '—'}
-                  </div>
-                  <div className="text-xs font-mono tabular-nums text-slate-500 mt-1">
-                    {config.replayEnabled
-                      ? `Replay 开启（${Math.round(config.replayRatio * 100)}% 混合）`
-                      : 'Replay 关闭（无保护）'}
-                  </div>
-                </div>
-
-                <div className="p-4">
                   <div className="text-xs text-slate-500">学生 C 多跳 MSE</div>
                   <div className="text-2xl font-mono tabular-nums font-semibold text-slate-900 mt-1">
                     {expertC?.newTaskHoldoutMse !== null && expertC?.newTaskHoldoutMse !== undefined
@@ -586,7 +651,19 @@ export default function App() {
                   <div className="text-xs font-mono tabular-nums text-slate-600 mt-1">
                     {latestCReport
                       ? `第 2 跳下降 ${latestCReport.newTaskImprovementPct.toFixed(2)}%`
-                      : `已记录 ${rollbackCount} 次回滚`}
+                      : '等待第 2 跳传播'}
+                  </div>
+                </div>
+
+                <div className="p-4">
+                  <div className="text-xs text-slate-500">多专家协作净收益 (MNS 0.4)</div>
+                  <div className="text-2xl font-mono tabular-nums font-semibold text-slate-900 mt-1">
+                    {state.composition ? `+${state.composition.collaborationGainPct.toFixed(2)}%` : '—'}
+                  </div>
+                  <div className="text-xs font-mono tabular-nums text-blue-700 mt-1">
+                    {state.composition
+                      ? `组合 ${state.composition.composedMse.toFixed(5)} vs 单专家 ${state.composition.bestSingleMse.toFixed(5)}`
+                      : '待运行组合评估'}
                   </div>
                 </div>
               </div>
@@ -598,6 +675,55 @@ export default function App() {
                 selectedExpertId={selectedExpertId}
                 onSelectExpert={setSelectedExpertId}
               />
+
+              {/* MNS 0.4 自动专家组合与协作收益评估面板 */}
+              {state.composition && (
+                <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">
+                        自动专家组合与协作收益评估（多域 900 条独立留出集）
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        协调器基于校准子集误差自动生成分域门控权重，对比单专家独立完成与多专家协作的误差改善
+                      </p>
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-emerald-700 font-semibold whitespace-nowrap">
+                      净收益 +{state.composition.collaborationGainPct.toFixed(2)}%
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-medium">
+                          <th className="py-2.5 px-4">子任务域</th>
+                          <th className="py-2.5 px-4">自动路由主专家</th>
+                          <th className="py-2.5 px-4 text-right">门控分配权重</th>
+                          <th className="py-2.5 px-4 text-right">最佳单专家 MSE</th>
+                          <th className="py-2.5 px-4 text-right">多专家组合 MSE</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {state.composition.regimeBreakdown.map((reg) => (
+                          <tr key={reg.regimeLabel} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 font-medium text-slate-900">{reg.regimeLabel}</td>
+                            <td className="py-2.5 px-4 font-mono text-blue-700">{reg.assignedExpertId}</td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                              {(reg.assignedWeight * 100).toFixed(1)}%
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                              {reg.bestSingleMse.toFixed(5)}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-900 font-semibold">
+                              {reg.composedMse.toFixed(5)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
               <TelemetryCharts
                 teacherCurve={state.baseline?.teacherCurve ?? []}

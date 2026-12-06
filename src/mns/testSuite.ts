@@ -474,6 +474,112 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
           }
         ),
     },
+    {
+      id: 'test_cosine_lr_improves_convergence',
+      name: '余弦学习率衰减压平后期震荡并提升教师/学生精度',
+      run: () =>
+        measureTest(
+          'test_cosine_lr_improves_convergence',
+          '余弦学习率衰减压平后期震荡并提升教师/学生精度',
+          'MNS 0.4 优化与调度',
+          () => {
+            const cosOrch = new CentralOrchestrator({
+              taskLabel: 'multiply',
+              seed: 202603,
+              teacherEpochs: 75,
+              studentTransferEpochs: 60,
+              lrDecay: 'cosine',
+            });
+            const cosBase = cosOrch.trainBaselines();
+            const tailLosses = cosBase.teacherCurve.slice(-10).map((m) => m.trainLoss);
+            const maxTail = Math.max(...tailLosses);
+
+            const passed = cosBase.teacherHoldoutMse < 0.0005 && maxTail < 0.0004;
+            return {
+              passed,
+              expected: '余弦调度下教师留出集 MSE < 0.0005 且尾轮训练损失尖峰 < 0.0004',
+              actual: `教师留出集 MSE=${cosBase.teacherHoldoutMse.toFixed(6)}，末 10 轮最大损失=${maxTail.toFixed(6)}`,
+              detail: 'Cosine Annealing 从 lr_max 平滑衰减至 0.12*lr_max，消除小批量过冲尖峰。',
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_dynamic_routing_and_pruning',
+      name: '动态通信图自动剪枝低收益噪声边并路由至最优教师',
+      run: () =>
+        measureTest(
+          'test_dynamic_routing_and_pruning',
+          '动态通信图自动剪枝低收益噪声边并路由至最优教师',
+          'MNS 0.4 动态路由',
+          () => {
+            const orch = new CentralOrchestrator({
+              taskLabel: 'multiply',
+              seed: 202603,
+              teacherEpochs: 70,
+              studentTransferEpochs: 55,
+              pruneThreshold: 0.25,
+            });
+            orch.trainBaselines();
+            orch.runMultiHopPropagation();
+            const decision = orch.registerDynamicCandidateAndRoute('network_C');
+            const prunedD = orch
+              .getConnections()
+              .find((e) => e.from === 'network_D' && e.to === 'network_C');
+
+            const passed =
+              prunedD !== undefined &&
+              !prunedD.active &&
+              prunedD.weight < 0.25 &&
+              decision.prunedEdges.includes('network_D->network_C') &&
+              decision.selectedSourceId !== 'network_D' &&
+              decision.outcome === 'ACCEPTED';
+
+            return {
+              passed,
+              expected: 'network_D->network_C 被自动剪枝 (active=false)，路由选择最优有效教师并被接受',
+              actual: `剪枝边=${decision.prunedEdges.join(',')} (w=${prunedD?.weight ?? 0})，最终选中=${decision.selectedSourceId} (${decision.outcome})`,
+              detail: decision.summary,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_expert_composition_collaboration_gain',
+      name: '自动专家组合在多域留出集上显著超越最佳单专家并产生正协作收益',
+      run: () =>
+        measureTest(
+          'test_expert_composition_collaboration_gain',
+          '自动专家组合在多域留出集上显著超越最佳单专家并产生正协作收益',
+          'MNS 0.4 专家组合',
+          () => {
+            const orch = new CentralOrchestrator({
+              taskLabel: 'multiply',
+              seed: 202603,
+              teacherEpochs: 70,
+              studentTransferEpochs: 55,
+            });
+            orch.trainBaselines();
+            orch.runMultiHopPropagation();
+            const comp = orch.evaluateCollaborationComposition();
+
+            const passed =
+              comp.positiveGain &&
+              comp.composedMse < 0.015 &&
+              comp.collaborationGainPct > 80 &&
+              comp.regimeBreakdown.length === 3;
+
+            return {
+              passed,
+              expected: '正协作收益 > 80%，自动组合 MSE < 0.015 且优于最佳单专家',
+              actual: `最佳单专家 ${comp.bestSingleExpertId} MSE=${comp.bestSingleMse.toFixed(5)} -> 组合 MSE=${comp.composedMse.toFixed(5)} (净收益 +${comp.collaborationGainPct.toFixed(2)}%)`,
+              detail: comp.regimeBreakdown
+                .map((r) => `${r.regimeLabel}->${r.assignedExpertId}(w=${r.assignedWeight.toFixed(2)})`)
+                .join(' | '),
+            };
+          }
+        ),
+    },
   ];
 }
 

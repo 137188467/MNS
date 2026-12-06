@@ -10,9 +10,10 @@ interface TopologyGraphProps {
 }
 
 const NODE_POSITIONS: Record<string, { x: number; y: number; title: string; subtitle: string }> = {
-  network_A: { x: 130, y: 120, title: 'network_A', subtitle: '教师专家节点' },
-  network_B: { x: 390, y: 120, title: 'network_B', subtitle: '中继学生节点' },
-  network_C: { x: 650, y: 120, title: 'network_C', subtitle: '末端学生节点' },
+  network_A: { x: 120, y: 110, title: 'network_A', subtitle: '教师专家节点' },
+  network_B: { x: 390, y: 110, title: 'network_B', subtitle: '中继学生节点' },
+  network_C: { x: 660, y: 110, title: 'network_C', subtitle: '末端学生节点' },
+  network_D: { x: 390, y: 235, title: 'network_D', subtitle: '噪声候选节点' },
 };
 
 export const TopologyGraph: React.FC<TopologyGraphProps> = ({
@@ -32,29 +33,31 @@ export const TopologyGraph: React.FC<TopologyGraphProps> = ({
   };
 
   const selectedExpert = experts.find((e) => e.expertId === selectedExpertId) ?? experts[0];
+  const hasD = experts.some((e) => e.expertId === 'network_D');
+  const svgHeight = hasD ? 305 : 220;
 
   return (
     <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
       <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-4">
         <div>
           <h2 className="text-sm font-semibold text-slate-900">
-            受控协作拓扑图
+            动态受控协作拓扑图
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            参数隔离的 CPU 专家网络，通过结构化 KnowledgePacket 协议与 EMA 稀疏连接权重协作
+            参数隔离的 CPU 专家网络，支持 EMA 权重动态路由与低收益边自动剪枝
           </p>
         </div>
         <div className="text-xs font-mono tabular-nums text-slate-500 whitespace-nowrap shrink-0">
-          {experts.length} 个专家 · {edges.length} 条稀疏连接
+          {experts.length} 个专家 · {edges.filter((e) => e.active).length}/{edges.length} 条活跃连接
         </div>
       </div>
 
       <div className="px-5 py-4 bg-slate-50/60 border-b border-slate-200">
         <svg
-          viewBox="0 0 780 230"
-          className="w-full h-52 select-none"
+          viewBox={`0 0 780 ${svgHeight}`}
+          className={`w-full ${hasD ? 'h-64' : 'h-52'} select-none`}
           role="img"
-          aria-label="MNS 0.3 专家协作拓扑图"
+          aria-label="MNS 0.4 动态专家协作拓扑图"
         >
           <defs>
             <marker
@@ -90,9 +93,20 @@ export const TopologyGraph: React.FC<TopologyGraphProps> = ({
             >
               <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706" />
             </marker>
+            <marker
+              id="arrow-pruned"
+              viewBox="0 0 10 10"
+              refX="8"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626" />
+            </marker>
           </defs>
 
-          <line x1="20" y1="120" x2="760" y2="120" stroke="#e2e8f0" strokeDasharray="3 4" strokeWidth="1" />
+          <line x1="20" y1="110" x2="760" y2="110" stroke="#e2e8f0" strokeDasharray="3 4" strokeWidth="1" />
 
           {edges.map((edge) => {
             const from = NODE_POSITIONS[edge.from];
@@ -100,58 +114,102 @@ export const TopologyGraph: React.FC<TopologyGraphProps> = ({
             if (!from || !to) return null;
 
             const latest = latestReportForEdge(edge.from, edge.to);
-            const isAccepted = latest?.outcome === 'ACCEPTED';
-            const isRolledBack = latest?.outcome === 'ROLLED_BACK';
+            const isPruned = !edge.active;
+            const isAccepted = !isPruned && latest?.outcome === 'ACCEPTED';
+            const isRolledBack = !isPruned && latest?.outcome === 'ROLLED_BACK';
 
-            const strokeColor = isAccepted
-              ? '#2563eb'
-              : isRolledBack
-                ? '#d97706'
-                : '#94a3b8';
-            const markerId = isAccepted
-              ? 'url(#arrow-nominal)'
-              : isRolledBack
-                ? 'url(#arrow-rollback)'
-                : 'url(#arrow-idle)';
+            const strokeColor = isPruned
+              ? '#dc2626'
+              : isAccepted
+                ? '#2563eb'
+                : isRolledBack
+                  ? '#d97706'
+                  : '#94a3b8';
+            const markerId = isPruned
+              ? 'url(#arrow-pruned)'
+              : isAccepted
+                ? 'url(#arrow-nominal)'
+                : isRolledBack
+                  ? 'url(#arrow-rollback)'
+                  : 'url(#arrow-idle)';
 
-            const startX = from.x + 78;
-            const endX = to.x - 82;
+            // Handle curved arc for A->C bypass edge so it doesn't overlap node B
+            const isBypassAC = edge.from === 'network_A' && edge.to === 'network_C';
+            if (isBypassAC) {
+              return (
+                <g key={`${edge.from}-${edge.to}`}>
+                  <path
+                    d="M 194 74 Q 390 10 584 74"
+                    fill="none"
+                    stroke={strokeColor}
+                    strokeWidth={1.5 + edge.weight * 1.5}
+                    strokeDasharray={isPruned ? '4 4' : undefined}
+                    markerEnd={markerId}
+                  />
+                  <text
+                    x="390"
+                    y="32"
+                    textAnchor="middle"
+                    className="fill-slate-700 text-[10px] font-mono tabular-nums"
+                  >
+                    直连 {edge.from}→{edge.to} · EMA w={edge.weight.toFixed(3)}
+                  </text>
+                </g>
+              );
+            }
+
+            const dx = to.x - from.x;
+            const dy = to.y - from.y;
+            const len = Math.hypot(dx, dy) || 1;
+            const ux = dx / len;
+            const uy = dy / len;
+
+            const startX = from.x + ux * 80;
+            const startY = from.y + uy * 48;
+            const endX = to.x - ux * 84;
+            const endY = to.y - uy * 52;
             const midX = (startX + endX) / 2;
+            const midY = (startY + endY) / 2;
 
             return (
               <g key={`${edge.from}-${edge.to}`}>
                 <line
                   x1={startX}
-                  y1={from.y}
+                  y1={startY}
                   x2={endX}
-                  y2={to.y}
+                  y2={endY}
                   stroke={strokeColor}
-                  strokeWidth={1.5 + edge.weight * 2}
+                  strokeWidth={isPruned ? 1.5 : 1.5 + edge.weight * 2}
+                  strokeDasharray={isPruned ? '5 4' : undefined}
                   markerEnd={markerId}
                 />
                 <text
                   x={midX}
-                  y={from.y - 16}
+                  y={midY - 12}
                   textAnchor="middle"
-                  className="fill-slate-700 text-[11px] font-mono tabular-nums"
+                  className={`text-[11px] font-mono tabular-nums ${isPruned ? 'fill-rose-700' : 'fill-slate-700'}`}
                 >
-                  EMA 权重 = {edge.weight.toFixed(3)}
+                  w = {edge.weight.toFixed(3)}
                 </text>
                 <text
                   x={midX}
-                  y={from.y + 22}
+                  y={midY + 18}
                   textAnchor="middle"
                   className={`text-[10px] font-mono ${
-                    isAccepted
-                      ? 'fill-blue-700'
-                      : isRolledBack
-                        ? 'fill-amber-700'
-                        : 'fill-slate-500'
+                    isPruned
+                      ? 'fill-rose-700'
+                      : isAccepted
+                        ? 'fill-blue-700'
+                        : isRolledBack
+                          ? 'fill-amber-700'
+                          : 'fill-slate-500'
                   }`}
                 >
-                  {latest
-                    ? `${latest.outcome === 'ACCEPTED' ? '第 ' + latest.hopCount + ' 跳已接受' : '已自动回滚'}`
-                    : '等待知识包'}
+                  {isPruned
+                    ? '已自动剪枝'
+                    : latest
+                      ? `${latest.outcome === 'ACCEPTED' ? '第 ' + latest.hopCount + ' 跳已接受' : '已自动回滚'}`
+                      : '待路由'}
                 </text>
               </g>
             );
@@ -182,7 +240,7 @@ export const TopologyGraph: React.FC<TopologyGraphProps> = ({
                   height="92"
                   rx="8"
                   fill="#ffffff"
-                  stroke={isSelected ? '#2563eb' : '#cbd5e1'}
+                  stroke={isSelected ? '#2563eb' : expert.role === 'candidate_unreliable' ? '#fca5a5' : '#cbd5e1'}
                   strokeWidth={isSelected ? 2 : 1}
                 />
                 <text
