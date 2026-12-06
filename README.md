@@ -127,7 +127,8 @@ Python 测试在 NumPy 不可用时会自动缩小样本规模并走纯 Python �
 
 ## 相关资料
 
-- [MNS 结构化思维链（CoT MVP）实验报告](MNS_CoT_思维链实验报告.md)
+- [简 / 繁 / 英地址识别与解析总实施计划](ROADMAP_ADDRESS_MNS.md)
+- [MNS 结构化思维链（CoT Phase 1–3）实验报告](MNS_CoT_思维链实验报告.md)
 - [MNS 0.5 实验结果与阶段总结](MNS_0.5_实验结果与阶段总结.md)
 - [MNS 0.4 实验结果与阶段总结](MNS_0.4_实验结果与阶段总结.md)
 - [GitHub 仓库](https://github.com/137188467/MNS)
