@@ -1,0 +1,706 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { DatasetsView } from './components/DatasetsView';
+import { ProvenanceView } from './components/ProvenanceView';
+import { TelemetryCharts } from './components/TelemetryCharts';
+import { TestSuiteView } from './components/TestSuiteView';
+import { TopologyGraph } from './components/TopologyGraph';
+import { TASK_METADATA } from './mns/datasets';
+import { BaselineTrainingSummary, CentralOrchestrator, DEFAULT_MNS_CONFIG } from './mns/orchestrator';
+import { runMnsAutomatedTestsAsync } from './mns/testSuite';
+import {
+  ConnectionEdge,
+  ExpertSummary,
+  KnowledgePacket,
+  MnsConfig,
+  TaskId,
+  TestCaseResult,
+  TransferReport,
+} from './mns/types';
+
+type ActiveTab = 'experiment' | 'provenance' | 'datasets' | 'tests';
+
+interface SnapshotState {
+  experts: ExpertSummary[];
+  edges: ConnectionEdge[];
+  packets: KnowledgePacket[];
+  reports: TransferReport[];
+  baseline: BaselineTrainingSummary | null;
+  baselineTrained: boolean;
+}
+
+function readOrchestratorState(orch: CentralOrchestrator): SnapshotState {
+  return {
+    experts: orch.getExpertSummaries(),
+    edges: orch.getConnections(),
+    packets: orch.getPackets(),
+    reports: orch.getReports(),
+    baseline: orch.getBaselineSummary(),
+    baselineTrained: orch.isBaselineTrained(),
+  };
+}
+
+export default function App() {
+  const orchRef = useRef<CentralOrchestrator>(
+    new CentralOrchestrator({
+      ...DEFAULT_MNS_CONFIG,
+      teacherEpochs: 65,
+      studentTransferEpochs: 50,
+    })
+  );
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('experiment');
+  const [config, setConfig] = useState<MnsConfig>(orchRef.current.config);
+  const [state, setState] = useState<SnapshotState>(() => readOrchestratorState(orchRef.current));
+  const [selectedExpertId, setSelectedExpertId] = useState<string>('network_B');
+  const [isBusy, setIsBusy] = useState<boolean>(false);
+  const [busyLabel, setBusyLabel] = useState<string>('');
+  const [lastActionNotice, setLastActionNotice] = useState<string>(
+    '已初始化 3 个参数隔离的 CPU 专家网络（2-32-32-1 MLP）及独立留出测试集。'
+  );
+
+  const [testResults, setTestResults] = useState<TestCaseResult[]>([]);
+  const [testsRunning, setTestsRunning] = useState<boolean>(false);
+  const [testProgress, setTestProgress] = useState<{ current: number; total: number }>({
+    current: 0,
+    total: 8,
+  });
+
+  const syncFromOrch = useCallback(() => {
+    setState(readOrchestratorState(orchRef.current));
+  }, []);
+
+  const yieldFrame = () => new Promise((resolve) => setTimeout(resolve, 16));
+
+  const handleRunFullPipeline = useCallback(async () => {
+    setIsBusy(true);
+    setBusyLabel('运行完整流水线...');
+    try {
+      await yieldFrame();
+      orchRef.current.reset(config);
+      const base = orchRef.current.trainBaselines();
+      syncFromOrch();
+      await yieldFrame();
+      const { hop1, hop2 } = orchRef.current.runMultiHopPropagation();
+      syncFromOrch();
+
+      const bReport = hop1.report;
+      const cReport = hop2?.report;
+      if (bReport.outcome === 'ACCEPTED' && cReport?.outcome === 'ACCEPTED') {
+        setLastActionNotice(
+          `流水线完成（耗时 ${base.durationMs + bReport.durationMs + cReport.durationMs} ms）· 学生 B MSE ${bReport.newTaskMseBefore.toFixed(5)} -> ${bReport.newTaskMseAfter.toFixed(5)} · 学生 C MSE ${cReport.newTaskMseBefore.toFixed(5)} -> ${cReport.newTaskMseAfter.toFixed(5)}`
+        );
+      } else {
+        setLastActionNotice(
+          `流水线触发保护机制：${bReport.rollbackReason ?? cReport?.rollbackReason ?? '校验未通过'}`
+        );
+      }
+    } finally {
+      setIsBusy(false);
+      setBusyLabel('');
+    }
+  }, [config, syncFromOrch]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void handleRunFullPipeline();
+    }, 60);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleTrainBaselines = async () => {
+    setIsBusy(true);
+    setBusyLabel('训练基线模型...');
+    try {
+      await yieldFrame();
+      orchRef.current.reset(config);
+      const base = orchRef.current.trainBaselines();
+      syncFromOrch();
+      setLastActionNotice(
+        `基线训练完成（${base.durationMs} ms）· 教师 A 留出集 MSE ${base.teacherHoldoutMse.toFixed(5)}`
+      );
+    } finally {
+      setIsBusy(false);
+      setBusyLabel('');
+    }
+  };
+
+  const handleTransferAB = async () => {
+    setIsBusy(true);
+    setBusyLabel('执行 A → B 迁移...');
+    try {
+      await yieldFrame();
+      orchRef.current.updateRuntimeConfig(config);
+      if (!orchRef.current.isBaselineTrained()) {
+        orchRef.current.trainBaselines();
+      }
+      const { report } = orchRef.current.transferKnowledge({
+        sourceExpertId: 'network_A',
+        targetExpertId: 'network_B',
+        queryInputs: orchRef.current.datasets.transferQueryAB,
+      });
+      syncFromOrch();
+      const statusText =
+        report.outcome === 'ACCEPTED'
+          ? '已接受'
+          : report.outcome === 'ROLLED_BACK'
+            ? '已回滚'
+            : '已拒绝';
+      setLastActionNotice(
+        `A → B ${statusText}：新任务 MSE ${report.newTaskMseBefore.toFixed(5)} -> ${report.newTaskMseAfter.toFixed(5)}`
+      );
+    } finally {
+      setIsBusy(false);
+      setBusyLabel('');
+    }
+  };
+
+  const handlePropagateBC = async () => {
+    setIsBusy(true);
+    setBusyLabel('执行 B → C 传播...');
+    try {
+      await yieldFrame();
+      orchRef.current.updateRuntimeConfig(config);
+      const packets = orchRef.current.getPackets();
+      const acceptedB = [...packets]
+        .reverse()
+        .find((p) => p.targetExpertId === 'network_B');
+
+      if (!acceptedB) {
+        setLastActionNotice('请先完成 A → B 知识迁移，再执行 B → C 多跳传播。');
+        return;
+      }
+
+      const { report } = orchRef.current.transferKnowledge({
+        sourceExpertId: 'network_B',
+        targetExpertId: 'network_C',
+        queryInputs: orchRef.current.datasets.transferQueryBC,
+        parentPacket: acceptedB,
+      });
+      syncFromOrch();
+      const statusText =
+        report.outcome === 'ACCEPTED'
+          ? '已接受'
+          : report.outcome === 'ROLLED_BACK'
+            ? '已回滚'
+            : '已拒绝';
+      setLastActionNotice(
+        `B → C ${statusText}：新任务 MSE ${report.newTaskMseBefore.toFixed(5)} -> ${report.newTaskMseAfter.toFixed(5)}`
+      );
+    } finally {
+      setIsBusy(false);
+      setBusyLabel('');
+    }
+  };
+
+  const handleInjectPoison = async () => {
+    setIsBusy(true);
+    setBusyLabel('注入投毒测试回滚...');
+    try {
+      await yieldFrame();
+      orchRef.current.updateRuntimeConfig(config);
+      const { report } = orchRef.current.injectPoisonedTransfer('network_B');
+      syncFromOrch();
+      setLastActionNotice(
+        `已向 network_B 注入投毒知识包 · 处理结果：${report.outcome === 'ROLLED_BACK' ? '已自动回滚快照' : report.outcome}（${report.rollbackReason ?? '未触发回滚'}）`
+      );
+    } finally {
+      setIsBusy(false);
+      setBusyLabel('');
+    }
+  };
+
+  const handleReset = () => {
+    orchRef.current.reset(config);
+    syncFromOrch();
+    setLastActionNotice('已重置全部专家参数、快照记录与 EMA 连接图权重。');
+  };
+
+  const handleExportGraph = () => {
+    const json = orchRef.current.exportConnectionsJson();
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `mns_0_3_connections_${config.taskLabel}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleRunTests = async () => {
+    setTestsRunning(true);
+    setTestResults([]);
+    setTestProgress({ current: 0, total: 8 });
+    try {
+      await runMnsAutomatedTestsAsync((result, current, total) => {
+        setTestProgress({ current, total });
+        setTestResults((prev) => [...prev, result]);
+      });
+    } finally {
+      setTestsRunning(false);
+    }
+  };
+
+  const expertA = state.experts.find((e) => e.expertId === 'network_A');
+  const expertB = state.experts.find((e) => e.expertId === 'network_B');
+  const expertC = state.experts.find((e) => e.expertId === 'network_C');
+
+  const latestBReport = [...state.reports]
+    .reverse()
+    .find((r) => r.targetExpertId === 'network_B' && r.outcome === 'ACCEPTED');
+  const latestCReport = [...state.reports]
+    .reverse()
+    .find((r) => r.targetExpertId === 'network_C' && r.outcome === 'ACCEPTED');
+  const rollbackCount = state.reports.filter((r) => r.outcome === 'ROLLED_BACK').length;
+
+  const parityPoints = orchRef.current.getHoldoutParitySample(selectedExpertId, 160);
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      {/* 严格三区顶栏 */}
+      <header className="bg-white border-b border-slate-200 px-6 py-3.5 flex items-center justify-between gap-8">
+        <a
+          href="#experiment"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('experiment');
+          }}
+          className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+        >
+          MNS 实验台
+        </a>
+
+        <nav className="flex items-center gap-6 text-sm font-medium text-slate-600">
+          {(
+            [
+              { id: 'experiment', label: '实验控制台' },
+              { id: 'provenance', label: '知识溯源' },
+              { id: 'datasets', label: '训练数据' },
+              { id: 'tests', label: '自动测试' },
+            ] as Array<{ id: ActiveTab; label: string }>
+          ).map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'border-blue-600 text-slate-900 font-semibold'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="shrink-0">
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => void handleRunFullPipeline()}
+            className="px-4 py-2 text-xs font-medium bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            {isBusy ? busyLabel : '运行完整流水线'}
+          </button>
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6">
+        {activeTab === 'experiment' && (
+          <div className="flex flex-col lg:flex-row gap-6 items-start">
+            {/* 左侧参数控制列 */}
+            <aside className="w-full lg:w-[340px] shrink-0 bg-white border border-slate-200 rounded-lg divide-y divide-slate-200">
+              <div className="p-5">
+                <h1 className="text-sm font-semibold text-slate-900">
+                  01. 实验参数配置
+                </h1>
+                <p className="text-xs text-slate-500 mt-1">
+                  调整目标函数、Replay 防遗忘比例及多跳传播限制。
+                </p>
+
+                <div className="mt-4 space-y-4 text-xs">
+                  <div>
+                    <label htmlFor="task-select" className="block font-medium text-slate-700 mb-1">
+                      目标数学任务
+                    </label>
+                    <select
+                      id="task-select"
+                      value={config.taskLabel}
+                      disabled={isBusy}
+                      onChange={(e) => {
+                        const nextTask = e.target.value as TaskId;
+                        const updated = { ...config, taskLabel: nextTask };
+                        setConfig(updated);
+                        orchRef.current.reset(updated);
+                        syncFromOrch();
+                      }}
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    >
+                      <option value="multiply">乘法任务 · x1 * x2</option>
+                      <option value="quadratic_mix">二次混合 · 0.7x1² - 0.5x2² + 0.3x1x2</option>
+                      <option value="sin_cos_wave">正余弦曲面 · 0.6sin(πx1)cos(πx2/2)</option>
+                    </select>
+                    <div className="mt-1 font-mono text-[11px] text-slate-500">
+                      {TASK_METADATA[config.taskLabel].formula}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between pt-1">
+                    <label htmlFor="replay-toggle" className="font-medium text-slate-700">
+                      Replay 混合训练
+                    </label>
+                    <button
+                      id="replay-toggle"
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() =>
+                        setConfig((prev) => ({ ...prev, replayEnabled: !prev.replayEnabled }))
+                      }
+                      className={`px-3 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap ${
+                        config.replayEnabled
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                      }`}
+                    >
+                      {config.replayEnabled ? '已开启' : '已关闭'}
+                    </button>
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between mb-1">
+                      <label htmlFor="replay-ratio" className="font-medium text-slate-700">
+                        Replay 旧任务混合比例
+                      </label>
+                      <span className="font-mono tabular-nums text-slate-900">
+                        {Math.round(config.replayRatio * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      id="replay-ratio"
+                      type="range"
+                      min={0}
+                      max={0.5}
+                      step={0.05}
+                      disabled={isBusy || !config.replayEnabled}
+                      value={config.replayRatio}
+                      onChange={(e) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          replayRatio: Number.parseFloat(e.target.value),
+                        }))
+                      }
+                      className="w-full accent-blue-600"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="max-forget" className="block font-medium text-slate-700 mb-1">
+                        最大遗忘阈值
+                      </label>
+                      <input
+                        id="max-forget"
+                        type="number"
+                        step={0.1}
+                        min={0.1}
+                        max={2.0}
+                        disabled={isBusy}
+                        value={config.maxForgettingRatio}
+                        onChange={(e) =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            maxForgettingRatio: Number.parseFloat(e.target.value) || 0.6,
+                          }))
+                        }
+                        className="w-full px-2.5 py-1.5 font-mono tabular-nums border border-slate-300 rounded-md"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="max-hops" className="block font-medium text-slate-700 mb-1">
+                        最大传播跳数
+                      </label>
+                      <input
+                        id="max-hops"
+                        type="number"
+                        min={1}
+                        max={4}
+                        disabled={isBusy}
+                        value={config.maxHops}
+                        onChange={(e) =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            maxHops: Number.parseInt(e.target.value, 10) || 3,
+                          }))
+                        }
+                        className="w-full px-2.5 py-1.5 font-mono tabular-nums border border-slate-300 rounded-md"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-5 space-y-2.5">
+                <h2 className="text-xs font-semibold text-slate-900 mb-2">
+                  02. 分步执行控制
+                </h2>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleTrainBaselines()}
+                  className="w-full py-2 px-3 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors text-left flex items-center justify-between"
+                >
+                  <span>1. 训练教师与学生基线模型</span>
+                  <span className="font-mono text-slate-500">
+                    {state.baselineTrained ? '就绪' : '待训练'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleTransferAB()}
+                  className="w-full py-2 px-3 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors text-left flex items-center justify-between"
+                >
+                  <span>2. 知识迁移 (A → B)</span>
+                  <span className="font-mono text-slate-500">第 1 跳</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handlePropagateBC()}
+                  className="w-full py-2 px-3 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors text-left flex items-center justify-between"
+                >
+                  <span>3. 多跳重封装传播 (B → C)</span>
+                  <span className="font-mono text-slate-500">第 2 跳</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleInjectPoison()}
+                  className="w-full py-2 px-3 text-xs font-medium text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md transition-colors text-left flex items-center justify-between"
+                >
+                  <span>4. 注入投毒知识包（验证回滚）</span>
+                  <span className="font-mono text-amber-700">保护测试</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleReset}
+                  className="w-full py-2 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 hover:bg-slate-50 rounded-md transition-colors"
+                >
+                  重置网络状态
+                </button>
+              </div>
+
+              <div className="p-5">
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="text-xs font-semibold text-slate-900">
+                    03. EMA 连接权重持久化
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={handleExportGraph}
+                    className="text-xs font-medium text-blue-600 hover:text-blue-800 whitespace-nowrap"
+                  >
+                    导出 JSON
+                  </button>
+                </div>
+                <div className="space-y-2 text-xs font-mono tabular-nums">
+                  {state.edges.map((edge) => (
+                    <div
+                      key={`${edge.from}-${edge.to}`}
+                      className="flex items-center justify-between py-1.5 border-b last:border-b-0 border-slate-100"
+                    >
+                      <span className="text-slate-700">
+                        {edge.from} → {edge.to}
+                      </span>
+                      <span className="text-slate-900 font-semibold">
+                        w = {edge.weight.toFixed(3)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </aside>
+
+            {/* 右侧主视图区 */}
+            <div className="flex-1 min-w-0 space-y-6">
+              <div className="bg-white border border-slate-200 rounded-lg px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <span className="text-slate-700 font-medium">{lastActionNotice}</span>
+                <span className="font-mono tabular-nums text-slate-500 whitespace-nowrap shrink-0">
+                  种子 {config.seed} · 独立留出集 1,500 条
+                </span>
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-lg grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
+                <div className="p-4">
+                  <div className="text-xs text-slate-500">教师 A 留出集 MSE</div>
+                  <div className="text-2xl font-mono tabular-nums font-semibold text-slate-900 mt-1">
+                    {expertA?.newTaskHoldoutMse !== null && expertA?.newTaskHoldoutMse !== undefined
+                      ? expertA.newTaskHoldoutMse.toFixed(5)
+                      : '—'}
+                  </div>
+                  <div className="text-xs font-mono text-slate-500 mt-1">
+                    {expertA?.modelVersion ?? 'v1.0.0'} · 1,600 条训练样本
+                  </div>
+                </div>
+
+                <div className="p-4">
+                  <div className="text-xs text-slate-500">学生 B 新任务 MSE</div>
+                  <div className="text-2xl font-mono tabular-nums font-semibold text-slate-900 mt-1">
+                    {expertB?.newTaskHoldoutMse !== null && expertB?.newTaskHoldoutMse !== undefined
+                      ? expertB.newTaskHoldoutMse.toFixed(5)
+                      : '—'}
+                  </div>
+                  <div className="text-xs font-mono tabular-nums text-emerald-700 mt-1">
+                    {latestBReport
+                      ? `第 1 跳下降 ${latestBReport.newTaskImprovementPct.toFixed(2)}%`
+                      : '等待第 1 跳迁移'}
+                  </div>
+                </div>
+
+                <div className="p-4">
+                  <div className="text-xs text-slate-500">学生 B 旧任务 MSE</div>
+                  <div className="text-2xl font-mono tabular-nums font-semibold text-slate-900 mt-1">
+                    {expertB?.oldTaskHoldoutMse !== null && expertB?.oldTaskHoldoutMse !== undefined
+                      ? expertB.oldTaskHoldoutMse.toFixed(5)
+                      : '—'}
+                  </div>
+                  <div className="text-xs font-mono tabular-nums text-slate-500 mt-1">
+                    {config.replayEnabled
+                      ? `Replay 开启（${Math.round(config.replayRatio * 100)}% 混合）`
+                      : 'Replay 关闭（无保护）'}
+                  </div>
+                </div>
+
+                <div className="p-4">
+                  <div className="text-xs text-slate-500">学生 C 多跳 MSE</div>
+                  <div className="text-2xl font-mono tabular-nums font-semibold text-slate-900 mt-1">
+                    {expertC?.newTaskHoldoutMse !== null && expertC?.newTaskHoldoutMse !== undefined
+                      ? expertC.newTaskHoldoutMse.toFixed(5)
+                      : '—'}
+                  </div>
+                  <div className="text-xs font-mono tabular-nums text-slate-600 mt-1">
+                    {latestCReport
+                      ? `第 2 跳下降 ${latestCReport.newTaskImprovementPct.toFixed(2)}%`
+                      : `已记录 ${rollbackCount} 次回滚`}
+                  </div>
+                </div>
+              </div>
+
+              <TopologyGraph
+                experts={state.experts}
+                edges={state.edges}
+                reports={state.reports}
+                selectedExpertId={selectedExpertId}
+                onSelectExpert={setSelectedExpertId}
+              />
+
+              <TelemetryCharts
+                teacherCurve={state.baseline?.teacherCurve ?? []}
+                reports={state.reports}
+                parityPoints={parityPoints}
+                selectedExpertId={selectedExpertId}
+              />
+
+              {state.reports.length > 0 && (
+                <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      知识传输与快照回滚审计记录
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('provenance')}
+                      className="text-xs font-medium text-blue-600 hover:text-blue-800 whitespace-nowrap"
+                    >
+                      查看完整溯源链 →
+                    </button>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-medium">
+                          <th className="py-2.5 px-4">传输路径</th>
+                          <th className="py-2.5 px-4">知识包 ID</th>
+                          <th className="py-2.5 px-4">父包 ID</th>
+                          <th className="py-2.5 px-4">处理结果</th>
+                          <th className="py-2.5 px-4 text-right">新任务 MSE（前 → 后）</th>
+                          <th className="py-2.5 px-4 text-right">旧任务 MSE（前 → 后）</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {state.reports.map((r) => (
+                          <tr key={r.id} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 font-mono text-slate-900 whitespace-nowrap">
+                              {r.sourceExpertId} → {r.targetExpertId} (第 {r.hopCount} 跳)
+                            </td>
+                            <td className="py-2.5 px-4 font-mono text-slate-600 whitespace-nowrap">
+                              {r.packetId}
+                            </td>
+                            <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
+                              {r.parentKnowledgeId ?? 'null'}
+                            </td>
+                            <td className="py-2.5 px-4 font-medium whitespace-nowrap">
+                              {r.outcome === 'ACCEPTED' && (
+                                <span className="text-emerald-700">● 已接受</span>
+                              )}
+                              {r.outcome === 'ROLLED_BACK' && (
+                                <span className="text-amber-700">↺ 已回滚</span>
+                              )}
+                              {r.outcome === 'REJECTED_VALIDATION' && (
+                                <span className="text-rose-700">✕ 已拒绝</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                              {r.newTaskMseBefore.toFixed(5)} → {r.newTaskMseAfter.toFixed(5)}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                              {r.oldTaskMseBefore !== null && r.oldTaskMseAfter !== null
+                                ? `${r.oldTaskMseBefore.toFixed(5)} → ${r.oldTaskMseAfter.toFixed(5)}`
+                                : '无'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'provenance' && (
+          <ProvenanceView packets={state.packets} reports={state.reports} />
+        )}
+
+        {activeTab === 'datasets' && (
+          <DatasetsView
+            bundle={orchRef.current.datasets}
+            onRegenerateSeed={(newSeed) => {
+              const updated = { ...config, seed: newSeed };
+              setConfig(updated);
+              orchRef.current.reset(updated);
+              syncFromOrch();
+              setLastActionNotice(`已使用种子 ${newSeed} 重新生成全部训练与留出数据集。`);
+            }}
+          />
+        )}
+
+        {activeTab === 'tests' && (
+          <TestSuiteView
+            results={testResults}
+            isRunning={testsRunning}
+            progressCurrent={testProgress.current}
+            progressTotal={testProgress.total}
+            onRunTests={() => void handleRunTests()}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

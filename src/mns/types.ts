@@ -1,0 +1,172 @@
+export type TaskId = 'multiply' | 'quadratic_mix' | 'sin_cos_wave';
+export type OldTaskId = 'linear_affine' | 'radial_norm';
+
+export interface Sample {
+  x: [number, number];
+  y: number;
+}
+
+export interface UnlabeledInput {
+  x: [number, number];
+}
+
+export interface ProvenanceEntry {
+  expertId: string;
+  packetId: string;
+  modelVersion: string;
+  hop: number;
+  taskLabel: string;
+  createdAt: string;
+  checksum: string;
+}
+
+export interface KnowledgePacket {
+  packetId: string;
+  sourceExpertId: string;
+  targetExpertId: string;
+  modelVersion: string;
+  parentKnowledgeId: string | null;
+  provenanceChain: ProvenanceEntry[];
+  knowledgeType: 'pseudo_labels' | 'supervised_samples';
+  taskLabel: TaskId;
+  createdAt: string;
+  hopCount: number;
+  maxHops: number;
+  visitedExperts: string[];
+  samples: Sample[];
+  checksum: string;
+}
+
+export interface ValidationCheck {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface PacketValidationResult {
+  valid: boolean;
+  checks: ValidationCheck[];
+  rejectionReason: string | null;
+}
+
+export interface ModelSnapshot {
+  weights: number[][][];
+  biases: number[][];
+  modelVersion: string;
+  knownTasks: string[];
+  createdAt: string;
+}
+
+export type TransferOutcome = 'ACCEPTED' | 'REJECTED_VALIDATION' | 'ROLLED_BACK';
+
+export interface EpochMetric {
+  epoch: number;
+  trainLoss: number;
+  newTaskMse?: number;
+  oldTaskMse?: number;
+}
+
+export interface TransferReport {
+  id: string;
+  timestamp: string;
+  packetId: string;
+  parentKnowledgeId: string | null;
+  sourceExpertId: string;
+  targetExpertId: string;
+  taskLabel: TaskId;
+  hopCount: number;
+  maxHops: number;
+  provenanceChain: ProvenanceEntry[];
+  sampleCount: number;
+  replaySampleCount: number;
+  replayRatio: number;
+  outcome: TransferOutcome;
+  validation: PacketValidationResult;
+  newTaskMseBefore: number;
+  newTaskMseAfter: number;
+  newTaskImprovementPct: number;
+  oldTaskMseBefore: number | null;
+  oldTaskMseAfter: number | null;
+  oldTaskDriftRatio: number | null;
+  rollbackReason: string | null;
+  epochCurve: EpochMetric[];
+  durationMs: number;
+}
+
+export interface ConnectionEdge {
+  from: string;
+  to: string;
+  weight: number;
+  transfersAttempted: number;
+  transfersAccepted: number;
+  transfersRolledBack: number;
+  transfersRejected: number;
+  lastUpdated: string;
+}
+
+export interface ExpertSummary {
+  expertId: string;
+  role: 'teacher' | 'student_relay' | 'student_leaf';
+  modelVersion: string;
+  architecture: string;
+  parameterCount: number;
+  primaryTask: string;
+  oldTask: OldTaskId | null;
+  replayBufferSize: number;
+  newTaskHoldoutMse: number | null;
+  oldTaskHoldoutMse: number | null;
+  acceptedPackets: string[];
+}
+
+export interface DatasetDescriptor {
+  id: string;
+  name: string;
+  role: string;
+  taskLabel: string;
+  formula: string;
+  sampleCount: number;
+  inputRange: string;
+  seed: number;
+  preview: Sample[];
+}
+
+export interface DatasetBundle {
+  taskLabel: TaskId;
+  seed: number;
+  teacherTrain: Sample[];
+  transferQueryAB: UnlabeledInput[];
+  transferQueryBC: UnlabeledInput[];
+  studentBWarmStart: Sample[];
+  studentCWarmStart: Sample[];
+  studentBOldTrain: Sample[];
+  studentBOldHoldout: Sample[];
+  studentCOldTrain: Sample[];
+  studentCOldHoldout: Sample[];
+  independentHoldout: Sample[];
+  descriptors: DatasetDescriptor[];
+}
+
+export interface MnsConfig {
+  taskLabel: TaskId;
+  seed: number;
+  teacherEpochs: number;
+  studentTransferEpochs: number;
+  replayEnabled: boolean;
+  replayRatio: number;
+  maxForgettingRatio: number;
+  forgettingAbsTolerance: number;
+  minImprovementRatio: number;
+  maxHops: number;
+  emaAlpha: number;
+}
+
+export interface TestCaseResult {
+  id: string;
+  name: string;
+  category: string;
+  passed: boolean;
+  durationMs: number;
+  expected: string;
+  actual: string;
+  detail: string;
+}

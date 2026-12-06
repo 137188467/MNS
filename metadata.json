@@ -1,0 +1,6 @@
+{
+  "name": "MNS 0.3 Controlled Multi-Network Workbench",
+  "description": "CPU-first multi-neural network system featuring parameter isolation, snapshot rollback, replay mixed training, knowledge provenance, and controlled multi-hop propagation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

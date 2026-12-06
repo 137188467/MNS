@@ -1,0 +1,496 @@
+import { computePacketChecksum } from './crypto';
+import { buildDatasetBundle, buildPoisonedPacket } from './datasets';
+import { CentralOrchestrator } from './orchestrator';
+import { KnowledgePacket, TestCaseResult } from './types';
+
+function measureTest(
+  id: string,
+  name: string,
+  category: string,
+  fn: () => { passed: boolean; expected: string; actual: string; detail: string }
+): TestCaseResult {
+  const start = performance.now();
+  try {
+    const res = fn();
+    return {
+      id,
+      name,
+      category,
+      passed: res.passed,
+      durationMs: Math.round(performance.now() - start),
+      expected: res.expected,
+      actual: res.actual,
+      detail: res.detail,
+    };
+  } catch (err) {
+    return {
+      id,
+      name,
+      category,
+      passed: false,
+      durationMs: Math.round(performance.now() - start),
+      expected: '无运行时异常',
+      actual: err instanceof Error ? err.message : String(err),
+      detail: '测试执行期间抛出了未预期异常。',
+    };
+  }
+}
+
+export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () => TestCaseResult }> {
+  let baseOrch: CentralOrchestrator | null = null;
+  let baseTeacherHoldoutMse = 0;
+
+  const ensureBase = () => {
+    if (!baseOrch) {
+      baseOrch = new CentralOrchestrator({
+        taskLabel: 'multiply',
+        seed: 202603,
+        teacherEpochs: 70,
+        studentTransferEpochs: 50,
+        replayEnabled: true,
+        replayRatio: 0.3,
+      });
+      const summary = baseOrch.trainBaselines();
+      baseTeacherHoldoutMse = summary.teacherHoldoutMse;
+    }
+    return baseOrch;
+  };
+
+  return [
+    {
+      id: 'test_valid_packet_accepted',
+      name: '合法 KnowledgePacket 可被接受并显著降低学生 B 留出集误差',
+      run: () =>
+        measureTest(
+          'test_valid_packet_accepted',
+          '合法 KnowledgePacket 可被接受并显著降低学生 B 留出集误差',
+          '校验与迁移',
+          () => {
+            const orch = new CentralOrchestrator({
+              taskLabel: 'multiply',
+              seed: 202603,
+              teacherEpochs: 70,
+              studentTransferEpochs: 50,
+              replayEnabled: true,
+              replayRatio: 0.3,
+            });
+            orch.trainBaselines();
+            const { packet, report } = orch.transferKnowledge({
+              sourceExpertId: 'network_A',
+              targetExpertId: 'network_B',
+              queryInputs: orch.datasets.transferQueryAB,
+            });
+            const passed =
+              report.validation.valid &&
+              report.outcome === 'ACCEPTED' &&
+              report.newTaskMseAfter < 0.005 &&
+              report.newTaskImprovementPct > 90 &&
+              packet.checksum.length === 64;
+
+            return {
+              passed,
+              expected: '结果=ACCEPTED，留出集 MSE < 0.005，改善幅度 > 90%',
+              actual: `结果=${report.outcome}，MSE=${report.newTaskMseBefore.toFixed(5)} -> ${report.newTaskMseAfter.toFixed(5)} (${report.newTaskImprovementPct.toFixed(2)}%)`,
+              detail: `知识包 ${packet.packetId} 携带 ${packet.samples.length} 条伪标签，全部 7 项接收端校验通过。`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_wrong_recipient_rejected',
+      name: '错误收件人的知识包被拒绝且不修改学生参数',
+      run: () =>
+        measureTest(
+          'test_wrong_recipient_rejected',
+          '错误收件人的知识包被拒绝且不修改学生参数',
+          '安全与校验',
+          () => {
+            const orch = ensureBase();
+            const expertA = orch.getExpert('network_A');
+            const expertB = orch.getExpert('network_B');
+            const beforeMse = expertB.evaluateMse(orch.datasets.independentHoldout);
+            const wrongTargetPacket = expertA.emitKnowledgePacket({
+              targetExpertId: 'network_C',
+              taskLabel: 'multiply',
+              queryInputs: orch.datasets.transferQueryAB.slice(0, 100),
+              maxHops: 3,
+            });
+
+            const report = expertB.receiveAndLearn(wrongTargetPacket, {
+              newTaskHoldout: orch.datasets.independentHoldout,
+              oldTaskHoldout: orch.datasets.studentBOldHoldout,
+              epochs: 10,
+              replayEnabled: true,
+              replayRatio: 0.3,
+              maxForgettingRatio: 0.6,
+              forgettingAbsTolerance: 0.008,
+              minImprovementRatio: 0.1,
+            });
+            const afterMse = expertB.evaluateMse(orch.datasets.independentHoldout);
+            const passed =
+              report.outcome === 'REJECTED_VALIDATION' &&
+              !report.validation.valid &&
+              Math.abs(beforeMse - afterMse) < 1e-12;
+
+            return {
+              passed,
+              expected: '结果=REJECTED_VALIDATION，模型 MSE 保持完全不变',
+              actual: `结果=${report.outcome}，原因="${report.validation.rejectionReason}"`,
+              detail: '在快照与训练前即拦截了收件人不匹配的知识包，模型权重未发生任何改变。',
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_corrupted_packets_rejected',
+      name: 'NaN、越界、重复样本及篡改校验和的非法知识包被全部拒绝',
+      run: () =>
+        measureTest(
+          'test_corrupted_packets_rejected',
+          'NaN、越界、重复样本及篡改校验和的非法知识包被全部拒绝',
+          '安全与校验',
+          () => {
+            const orch = ensureBase();
+            const expertA = orch.getExpert('network_A');
+            const expertB = orch.getExpert('network_B');
+            const validBase = expertA.emitKnowledgePacket({
+              targetExpertId: 'network_B',
+              taskLabel: 'multiply',
+              queryInputs: orch.datasets.transferQueryAB.slice(0, 80),
+              maxHops: 3,
+            });
+
+            const makeVariant = (
+              mutate: (p: KnowledgePacket) => void,
+              recomputeHash = false
+            ): KnowledgePacket => {
+              const clone: KnowledgePacket = JSON.parse(JSON.stringify(validBase));
+              mutate(clone);
+              if (recomputeHash) {
+                clone.checksum = computePacketChecksum({
+                  packetId: clone.packetId,
+                  sourceExpertId: clone.sourceExpertId,
+                  targetExpertId: clone.targetExpertId,
+                  modelVersion: clone.modelVersion,
+                  parentKnowledgeId: clone.parentKnowledgeId,
+                  knowledgeType: clone.knowledgeType,
+                  taskLabel: clone.taskLabel,
+                  createdAt: clone.createdAt,
+                  hopCount: clone.hopCount,
+                  maxHops: clone.maxHops,
+                  visitedExperts: clone.visitedExperts,
+                  samples: clone.samples,
+                });
+              }
+              return clone;
+            };
+
+            const nanPacket = makeVariant((p) => {
+              p.samples[0].y = Number.NaN;
+            });
+            const rangePacket = makeVariant((p) => {
+              p.samples[0].x = [9.5, 0.2];
+            }, true);
+            const dupPacket = makeVariant((p) => {
+              for (let i = 1; i < 40; i++) {
+                p.samples[i] = { ...p.samples[0] };
+              }
+            }, true);
+            const tamperedPacket = makeVariant((p) => {
+              p.samples[5].y += 0.25;
+            }, false);
+
+            const checks = [nanPacket, rangePacket, dupPacket, tamperedPacket].map((pkt) =>
+              expertB.validateKnowledgePacket(pkt)
+            );
+            const allRejected = checks.every((c) => !c.valid);
+
+            return {
+              passed: allRejected,
+              expected: '4 类构造异常/篡改知识包全部被拒绝',
+              actual: `已拦截 ${checks.filter((c) => !c.valid).length}/4 个非法知识包`,
+              detail: checks.map((c) => c.rejectionReason).join(' | '),
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_snapshot_rollback_on_degradation',
+      name: '性能退化时自动回滚至学习前快照且参数位级一致',
+      run: () =>
+        measureTest(
+          'test_snapshot_rollback_on_degradation',
+          '性能退化时自动回滚至学习前快照且参数位级一致',
+          '快照与回滚',
+          () => {
+            const orch = new CentralOrchestrator({
+              taskLabel: 'multiply',
+              seed: 202603,
+              teacherEpochs: 60,
+              studentTransferEpochs: 40,
+              replayEnabled: true,
+              replayRatio: 0.3,
+            });
+            orch.trainBaselines();
+            const expertB = orch.getExpert('network_B');
+            const versionBefore = expertB.getModelVersion();
+            const probeBefore = expertB.predict([0.45, -0.65]);
+
+            const poisoned = buildPoisonedPacket(
+              'network_A',
+              'network_B',
+              'multiply',
+              orch.datasets.transferQueryAB,
+              3
+            );
+
+            const { report } = orch.transferKnowledge({
+              sourceExpertId: 'network_A',
+              targetExpertId: 'network_B',
+              customPacket: poisoned,
+            });
+
+            const versionAfter = expertB.getModelVersion();
+            const probeAfter = expertB.predict([0.45, -0.65]);
+            const bitExactRestore = Math.abs(probeBefore - probeAfter) < 1e-12;
+            const passed =
+              report.outcome === 'ROLLED_BACK' &&
+              versionBefore === versionAfter &&
+              bitExactRestore;
+
+            return {
+              passed,
+              expected: '结果=ROLLED_BACK，版本号不变，探针预测值完全还原',
+              actual: `结果=${report.outcome}，版本=${versionBefore}->${versionAfter}，探针误差=${Math.abs(probeBefore - probeAfter).toExponential(2)}`,
+              detail: report.rollbackReason ?? '快照恢复成功。',
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_replay_protects_old_task',
+      name: 'Replay 混合训练将旧任务遗忘控制在阈值以内（对比无 Replay 遗忘）',
+      run: () =>
+        measureTest(
+          'test_replay_protects_old_task',
+          'Replay 混合训练将旧任务遗忘控制在阈值以内（对比无 Replay 遗忘）',
+          'Replay 遗忘保护',
+          () => {
+            const noReplayOrch = new CentralOrchestrator({
+              taskLabel: 'multiply',
+              seed: 202603,
+              teacherEpochs: 65,
+              studentTransferEpochs: 50,
+              replayEnabled: false,
+              replayRatio: 0,
+            });
+            noReplayOrch.trainBaselines();
+            const noReplayRes = noReplayOrch.transferKnowledge({
+              sourceExpertId: 'network_A',
+              targetExpertId: 'network_B',
+              queryInputs: noReplayOrch.datasets.transferQueryAB,
+            });
+
+            const replayOrch = new CentralOrchestrator({
+              taskLabel: 'multiply',
+              seed: 202603,
+              teacherEpochs: 65,
+              studentTransferEpochs: 50,
+              replayEnabled: true,
+              replayRatio: 0.3,
+            });
+            replayOrch.trainBaselines();
+            const replayRes = replayOrch.transferKnowledge({
+              sourceExpertId: 'network_A',
+              targetExpertId: 'network_B',
+              queryInputs: replayOrch.datasets.transferQueryAB,
+            });
+
+            const oldAfterReplay = replayRes.report.oldTaskMseAfter ?? 999;
+            const oldBeforeReplay = replayRes.report.oldTaskMseBefore ?? 0;
+            const newAfterReplay = replayRes.report.newTaskMseAfter;
+            const passed =
+              replayRes.report.outcome === 'ACCEPTED' &&
+              newAfterReplay < 0.005 &&
+              oldAfterReplay <= oldBeforeReplay * 1.6 + 0.008 &&
+              noReplayRes.report.outcome === 'ROLLED_BACK';
+
+            return {
+              passed,
+              expected: '开启 Replay 时接受更新且旧任务受控；关闭 Replay 时因遗忘超限触发回滚',
+              actual: `开启 Replay：旧任务 ${oldBeforeReplay.toFixed(5)}->${oldAfterReplay.toFixed(5)}，新任务=${newAfterReplay.toFixed(5)} (${replayRes.report.outcome}) | 关闭 Replay：${noReplayRes.report.outcome}`,
+              detail: `Replay 将 ${replayRes.report.replaySampleCount} 条旧任务记忆样本与 ${replayRes.report.sampleCount} 条新传入伪标签混合训练。`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_multihop_provenance_chain',
+      name: '受控多跳 A → B → C 传播保证来源链连续可追溯',
+      run: () =>
+        measureTest(
+          'test_multihop_provenance_chain',
+          '受控多跳 A → B → C 传播保证来源链连续可追溯',
+          '多跳传播与溯源',
+          () => {
+            const orch = new CentralOrchestrator({
+              taskLabel: 'multiply',
+              seed: 202603,
+              teacherEpochs: 75,
+              studentTransferEpochs: 55,
+              replayEnabled: true,
+              replayRatio: 0.3,
+              maxHops: 3,
+            });
+            orch.trainBaselines();
+            const { hop1, hop2 } = orch.runMultiHopPropagation();
+
+            const p1 = hop1.packet;
+            const p2 = hop2?.packet ?? null;
+            const r2 = hop2?.report ?? null;
+
+            const chainContinuous =
+              p2 !== null &&
+              r2 !== null &&
+              hop1.report.outcome === 'ACCEPTED' &&
+              r2.outcome === 'ACCEPTED' &&
+              p1.hopCount === 1 &&
+              p1.parentKnowledgeId === null &&
+              p2.hopCount === 2 &&
+              p2.parentKnowledgeId === p1.packetId &&
+              p2.provenanceChain.length === 2 &&
+              p2.provenanceChain[0].expertId === 'network_A' &&
+              p2.provenanceChain[0].packetId === p1.packetId &&
+              p2.provenanceChain[1].expertId === 'network_B' &&
+              p2.provenanceChain[1].packetId === p2.packetId &&
+              r2.newTaskMseAfter < 0.008 &&
+              (r2.oldTaskMseAfter ?? 999) < 0.015;
+
+            return {
+              passed: chainContinuous,
+              expected: 'A→B→C 均被接受，parentKnowledgeId 连续，C 新任务 MSE < 0.008 且旧任务 < 0.015',
+              actual:
+                p2 && r2
+                  ? `P1→P2 已链接 (${p1.packetId} -> ${p2.packetId})，C 新任务 MSE=${r2.newTaskMseAfter.toFixed(5)}，旧任务 MSE=${(r2.oldTaskMseAfter ?? 0).toFixed(5)}`
+                  : '第 2 跳未执行',
+              detail: p2
+                ? `来源链：${p2.provenanceChain.map((e) => `${e.expertId}(第${e.hop}跳, ${e.modelVersion})`).join(' -> ')}`
+                : '第 1 跳失败，未进入第 2 跳。',
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_loop_and_max_hop_guard',
+      name: '路由环路 (B → A) 与超过最大跳数 (> maxHops) 被强制拦截',
+      run: () =>
+        measureTest(
+          'test_loop_and_max_hop_guard',
+          '路由环路 (B → A) 与超过最大跳数 (> maxHops) 被强制拦截',
+          '多跳传播与溯源',
+          () => {
+            const orch = ensureBase();
+            const expertA = orch.getExpert('network_A');
+            const expertB = orch.getExpert('network_B');
+            const p1 = expertA.emitKnowledgePacket({
+              targetExpertId: 'network_B',
+              taskLabel: 'multiply',
+              queryInputs: orch.datasets.transferQueryAB.slice(0, 60),
+              maxHops: 2,
+            });
+            const cyclePacket = expertB.emitKnowledgePacket({
+              targetExpertId: 'network_A',
+              taskLabel: 'multiply',
+              queryInputs: orch.datasets.transferQueryBC.slice(0, 60),
+              maxHops: 2,
+              parentPacket: p1,
+            });
+            const cycleValidation = expertA.validateKnowledgePacket(cyclePacket);
+
+            const overflowPacket = expertB.emitKnowledgePacket({
+              targetExpertId: 'network_C',
+              taskLabel: 'multiply',
+              queryInputs: orch.datasets.transferQueryBC.slice(0, 60),
+              maxHops: 2,
+              parentPacket: cyclePacket,
+            });
+            const expertC = orch.getExpert('network_C');
+            const overflowValidation = expertC.validateKnowledgePacket(overflowPacket);
+
+            const passed = !cycleValidation.valid && !overflowValidation.valid;
+
+            return {
+              passed,
+              expected: '环路回传（A 已访问）与超跳数（3 > maxHops 2）均被拒绝',
+              actual: `环路校验=${cycleValidation.valid}，超跳校验=${overflowValidation.valid}`,
+              detail: `环路拦截：${cycleValidation.rejectionReason} | 超跳拦截：${overflowValidation.rejectionReason}`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_holdout_disjoint_and_ema',
+      name: '独立留出集与训练集零重叠，且协调器 EMA 连接权重正常更新',
+      run: () =>
+        measureTest(
+          'test_holdout_disjoint_and_ema',
+          '独立留出集与训练集零重叠，且协调器 EMA 连接权重正常更新',
+          '数据隔离与协调器',
+          () => {
+            ensureBase();
+            const bundle = buildDatasetBundle('multiply', 202603);
+            const trainKeys = new Set(
+              bundle.teacherTrain.map((s) => `${s.x[0].toFixed(6)},${s.x[1].toFixed(6)}`)
+            );
+            const overlap = bundle.independentHoldout.filter((s) =>
+              trainKeys.has(`${s.x[0].toFixed(6)},${s.x[1].toFixed(6)}`)
+            ).length;
+
+            const orch = new CentralOrchestrator({ taskLabel: 'multiply', seed: 202603 });
+            orch.trainBaselines();
+            const initialEdge = orch
+              .getConnections()
+              .find((e) => e.from === 'network_A' && e.to === 'network_B');
+            const initialWeight = initialEdge?.weight ?? 0;
+            orch.runMultiHopPropagation();
+            const updatedEdge = orch
+              .getConnections()
+              .find((e) => e.from === 'network_A' && e.to === 'network_B');
+            const updatedWeight = updatedEdge?.weight ?? 0;
+            const jsonExport = orch.exportConnectionsJson();
+
+            const passed =
+              overlap === 0 &&
+              updatedWeight > initialWeight &&
+              jsonExport.includes('network_A') &&
+              baseTeacherHoldoutMse < 0.002;
+
+            return {
+              passed,
+              expected: '留出集重叠=0，EMA 边权提升，连接图 JSON 导出有效',
+              actual: `重叠数=${overlap}，边权=${initialWeight} -> ${updatedWeight}，教师留出集 MSE=${baseTeacherHoldoutMse.toFixed(6)}`,
+              detail: `已比对 ${bundle.independentHoldout.length} 条留出测试样本与 ${bundle.teacherTrain.length} 条训练样本。`,
+            };
+          }
+        ),
+    },
+  ];
+}
+
+export function runMnsAutomatedTests(): TestCaseResult[] {
+  return buildMnsTestTasks().map((task) => task.run());
+}
+
+export async function runMnsAutomatedTestsAsync(
+  onTestComplete?: (result: TestCaseResult, index: number, total: number) => void
+): Promise<TestCaseResult[]> {
+  const tasks = buildMnsTestTasks();
+  const results: TestCaseResult[] = [];
+  for (let i = 0; i < tasks.length; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 16));
+    const result = tasks[i].run();
+    results.push(result);
+    onTestComplete?.(result, i + 1, tasks.length);
+  }
+  return results;
+}
