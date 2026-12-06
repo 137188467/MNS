@@ -5,7 +5,12 @@ import { ProvenanceView } from './components/ProvenanceView';
 import { TelemetryCharts } from './components/TelemetryCharts';
 import { TestSuiteView } from './components/TestSuiteView';
 import { TopologyGraph } from './components/TopologyGraph';
-import { runHierarchicalCotAblation, runSelfRefineCotAblation } from './mns/cot';
+import {
+  runCotDistillationAblation,
+  runCotEdgeFeedbackAblation,
+  runHierarchicalCotAblation,
+  runSelfRefineCotAblation,
+} from './mns/cot';
 import { TASK_METADATA } from './mns/datasets';
 import { BaselineTrainingSummary, CentralOrchestrator, DEFAULT_MNS_CONFIG } from './mns/orchestrator';
 import { runMnsAutomatedTestsAsync } from './mns/testSuite';
@@ -13,6 +18,8 @@ import {
   CompositionReport,
   ConnectionEdge,
   CotAblationReport,
+  CotDistillationReport,
+  CotEdgeFeedbackReport,
   DynamicRouteDecision,
   ExpertSummary,
   JointInferenceReport,
@@ -74,11 +81,13 @@ export default function App() {
   const [testsRunning, setTestsRunning] = useState<boolean>(false);
   const [testProgress, setTestProgress] = useState<{ current: number; total: number }>({
     current: 0,
-    total: 17,
+    total: 19,
   });
   const [cotRunning, setCotRunning] = useState<boolean>(false);
   const [cotHierarchical, setCotHierarchical] = useState<CotAblationReport | null>(null);
   const [cotSelfRefine, setCotSelfRefine] = useState<CotAblationReport | null>(null);
+  const [cotDistillation, setCotDistillation] = useState<CotDistillationReport | null>(null);
+  const [cotEdgeFeedback, setCotEdgeFeedback] = useState<CotEdgeFeedbackReport | null>(null);
 
   const syncFromOrch = useCallback(() => {
     setState(readOrchestratorState(orchRef.current));
@@ -283,7 +292,7 @@ export default function App() {
   const handleRunTests = async () => {
     setTestsRunning(true);
     setTestResults([]);
-    setTestProgress({ current: 0, total: 17 });
+    setTestProgress({ current: 0, total: 19 });
     try {
       await runMnsAutomatedTestsAsync((result, current, total) => {
         setTestProgress({ current, total });
@@ -298,11 +307,13 @@ export default function App() {
     setCotRunning(true);
     try {
       await yieldFrame();
-      const hRep = runHierarchicalCotAblation({ seed: config.seed });
-      setCotHierarchical(hRep);
+      setCotDistillation(runCotDistillationAblation({ seed: config.seed }));
       await yieldFrame();
-      const rRep = runSelfRefineCotAblation({ seed: config.seed });
-      setCotSelfRefine(rRep);
+      setCotEdgeFeedback(runCotEdgeFeedbackAblation({ seed: config.seed }));
+      await yieldFrame();
+      setCotHierarchical(runHierarchicalCotAblation({ seed: config.seed }));
+      await yieldFrame();
+      setCotSelfRefine(runSelfRefineCotAblation({ seed: config.seed }));
     } finally {
       setCotRunning(false);
     }
@@ -889,6 +900,8 @@ export default function App() {
           <CotReasoningView
             hierarchicalReport={cotHierarchical}
             selfRefineReport={cotSelfRefine}
+            distillationReport={cotDistillation}
+            edgeFeedbackReport={cotEdgeFeedback}
             isRunning={cotRunning}
             onRunAblation={() => void handleRunCotAblation()}
           />

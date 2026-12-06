@@ -27,7 +27,7 @@ export interface KnowledgePacket {
   modelVersion: string;
   parentKnowledgeId: string | null;
   provenanceChain: ProvenanceEntry[];
-  knowledgeType: 'pseudo_labels' | 'supervised_samples';
+  knowledgeType: 'pseudo_labels' | 'supervised_samples' | 'reasoning_trace';
   taskLabel: TaskId;
   createdAt: string;
   hopCount: number;
@@ -35,6 +35,7 @@ export interface KnowledgePacket {
   visitedExperts: string[];
   samples: Sample[];
   checksum: string;
+  reasoningTraces?: ReasoningTrace[];
 }
 
 export interface ValidationCheck {
@@ -313,6 +314,7 @@ export interface ReasoningStep {
   backtracked: boolean;
   fallbackReason: string | null;
   latencyUs: number;
+  failedCandidates: string[];
 }
 
 export interface ReasoningTrace {
@@ -349,6 +351,48 @@ export interface CotAblationReport {
   holdoutSamples: number;
   methods: CotMethodResult[];
   sampleTraces: ReasoningTrace[];
+}
+
+export interface CotDistillationMethodResult {
+  method: string;
+  knowledgeType: string;
+  packetValid: boolean;
+  outcome: TransferOutcome;
+  holdoutMse: number;
+  rmse: number;
+  gainVsPseudoPct: number;
+  oldTaskMseBefore: number | null;
+  oldTaskMseAfter: number | null;
+  oldTaskProtected: boolean;
+  avgSteps: number;
+  parameterCount: number;
+  checksumPrefix: string;
+}
+
+export interface CotDistillationReport {
+  timestamp: string;
+  seed: number;
+  querySamples: number;
+  holdoutSamples: number;
+  teacherChainMse: number;
+  methods: CotDistillationMethodResult[];
+  tamperedPacketRejected: boolean;
+  tamperedRejectionReason: string | null;
+}
+
+export interface CotEdgeFeedbackReport {
+  timestamp: string;
+  seed: number;
+  probeSamples: number;
+  steadySamples: number;
+  prunedEdges: string[];
+  probeBacktrackRatePct: number;
+  steadyBacktrackRatePct: number;
+  probeAvgCalls: number;
+  steadyAvgCalls: number;
+  probeMse: number;
+  steadyMse: number;
+  finalEdges: ConnectionEdge[];
 }
 
 export interface TestCaseResult {

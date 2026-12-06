@@ -105,8 +105,18 @@ export function computePacketChecksum(payload: {
   maxHops: number;
   visitedExperts: string[];
   samples: Array<{ x: [number, number]; y: number }>;
+  reasoningTraces?: Array<{
+    chainId: string;
+    finalOutput: number;
+    steps: Array<{
+      stepId: string;
+      outputKey: string;
+      finalValue: number;
+      verified: boolean;
+    }>;
+  }>;
 }): string {
-  const canonical = JSON.stringify({
+  const canonicalObj: Record<string, unknown> = {
     packetId: payload.packetId,
     sourceExpertId: payload.sourceExpertId,
     targetExpertId: payload.targetExpertId,
@@ -123,6 +133,19 @@ export function computePacketChecksum(payload: {
       Number(s.x[1].toFixed(8)),
       Number(s.y.toFixed(8)),
     ]),
-  });
+  };
+  if (payload.reasoningTraces !== undefined) {
+    canonicalObj.reasoningTraces = payload.reasoningTraces.map((tr) => ({
+      chainId: tr.chainId,
+      finalOutput: Number(tr.finalOutput.toFixed(8)),
+      steps: tr.steps.map((st) => [
+        st.stepId,
+        st.outputKey,
+        Number(st.finalValue.toFixed(8)),
+        Boolean(st.verified),
+      ]),
+    }));
+  }
+  const canonical = JSON.stringify(canonicalObj);
   return sha256Hex(canonical);
 }

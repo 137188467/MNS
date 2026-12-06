@@ -1,6 +1,8 @@
 import { computePacketChecksum } from './crypto';
 import {
   ChainExecutor,
+  runCotDistillationAblation,
+  runCotEdgeFeedbackAblation,
   runHierarchicalCotAblation,
   runSelfRefineCotAblation,
 } from './cot';
@@ -886,6 +888,78 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
               expected: 'cot_self_refine 留出集 MSE 同时低于 step2_draft_only 与 direct_mlp',
               actual: `direct=${direct.holdoutMse.toFixed(5)} -> draft=${draft.holdoutMse.toFixed(5)} -> self_refine=${refine.holdoutMse.toFixed(5)} (+${refine.gainVsDirectPct.toFixed(2)}%)`,
               detail: `3 步显式轨迹：s1 -> y0 -> y0 + Δy（同 360 条样本，零外部数据）`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_cot_trace_packet_distillation_and_tamper_guard',
+      name: 'CoT 轨迹知识包蒸馏（reasoning_trace）优于终值伪标签，且篡改中间步被 SHA-256 拦截',
+      run: () =>
+        measureTest(
+          'test_cot_trace_packet_distillation_and_tamper_guard',
+          'CoT 轨迹知识包蒸馏（reasoning_trace）优于终值伪标签，且篡改中间步被 SHA-256 拦截',
+          'CoT Phase 3 蒸馏',
+          () => {
+            const rep = runCotDistillationAblation({
+              seed: 202603,
+              queryCount: 300,
+              holdoutCount: 500,
+              epochs: 85,
+              replayRatio: 0.45,
+            });
+            const byM = new Map(rep.methods.map((m) => [m.method, m]));
+            const stPseudo = byM.get('student_pseudo_mlp')!;
+            const stDeep = byM.get('student_pseudo_deep')!;
+            const stCot = byM.get('student_cot_distill')!;
+
+            const passed =
+              rep.tamperedPacketRejected &&
+              stCot.packetValid &&
+              stCot.outcome === 'ACCEPTED' &&
+              stCot.oldTaskProtected &&
+              stCot.holdoutMse < stPseudo.holdoutMse &&
+              stCot.holdoutMse < stDeep.holdoutMse &&
+              stCot.gainVsPseudoPct > 40;
+
+            return {
+              passed,
+              expected: '篡改轨迹包被拒绝，CoT 轨迹蒸馏 ACCEPTED 且同时优于 pseudo_mlp 与 pseudo_deep (>40%)，旧任务受保护',
+              actual: `pseudo=${stPseudo.holdoutMse.toFixed(5)}, deep=${stDeep.holdoutMse.toFixed(5)} -> cot_distill=${stCot.holdoutMse.toFixed(5)}(+${stCot.gainVsPseudoPct.toFixed(2)}%), tamperBlocked=${rep.tamperedPacketRejected}`,
+              detail: `旧任务 MSE=${stCot.oldTaskMseBefore?.toFixed(5)}->${stCot.oldTaskMseAfter?.toFixed(5)} | 拦截原因=${rep.tamperedRejectionReason ?? '无'}`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_cot_backtrack_feeds_ema_and_prunes_faulty_edge',
+      name: '思维链步级回溯失败联动协调器 EMA 边权，自动剪枝故障边使稳态回溯归零',
+      run: () =>
+        measureTest(
+          'test_cot_backtrack_feeds_ema_and_prunes_faulty_edge',
+          '思维链步级回溯失败联动协调器 EMA 边权，自动剪枝故障边使稳态回溯归零',
+          'CoT Phase 3 闭环剪枝',
+          () => {
+            const rep = runCotEdgeFeedbackAblation({
+              seed: 202603,
+              probeCount: 30,
+              steadyCount: 300,
+              epochs: 70,
+            });
+            const passed =
+              rep.prunedEdges.includes('expert_wave_faulty_primary->step_1_wave') &&
+              rep.probeBacktrackRatePct > 0 &&
+              rep.steadyBacktrackRatePct === 0 &&
+              Math.abs(rep.steadyAvgCalls - 3.0) < 1e-4 &&
+              rep.steadyMse < 0.008;
+
+            return {
+              passed,
+              expected: '探测期剪除故障边 expert_wave_faulty_primary->step_1_wave，稳态期回溯率=0%、调用=3.00',
+              actual: `pruned=[${rep.prunedEdges.join(',')}], bt=${rep.probeBacktrackRatePct.toFixed(1)}%->${rep.steadyBacktrackRatePct.toFixed(1)}%, calls=${rep.probeAvgCalls.toFixed(2)}->${rep.steadyAvgCalls.toFixed(2)}, steadyMSE=${rep.steadyMse.toFixed(5)}`,
+              detail: rep.finalEdges
+                .map((e) => `${e.from}->${e.to}:${e.active ? `w=${e.weight.toFixed(3)}` : `剪枝(${e.weight.toFixed(3)})`}`)
+                .join(' | '),
             };
           }
         ),

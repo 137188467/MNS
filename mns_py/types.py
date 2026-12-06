@@ -41,7 +41,7 @@ class KnowledgePacket:
     model_version: str
     parent_knowledge_id: Optional[str]
     provenance_chain: List[ProvenanceEntry]
-    knowledge_type: Literal["pseudo_labels", "supervised_samples"]
+    knowledge_type: Literal["pseudo_labels", "supervised_samples", "reasoning_trace"]
     task_label: TaskId
     created_at: str
     hop_count: int
@@ -49,6 +49,7 @@ class KnowledgePacket:
     visited_experts: List[str]
     samples: List[Sample]
     checksum: str
+    reasoning_traces: Optional[List[ReasoningTrace]] = None
 
 
 @dataclass
@@ -274,6 +275,7 @@ class ReasoningStep:
     backtracked: bool
     fallback_reason: Optional[str]
     latency_us: float
+    failed_candidates: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -313,6 +315,51 @@ class CotAblationReport:
     holdout_samples: int
     methods: List[CotMethodResult]
     sample_traces: List[ReasoningTrace] = field(default_factory=list)
+
+
+@dataclass
+class CotDistillationMethodResult:
+    method: str
+    knowledge_type: str
+    packet_valid: bool
+    outcome: TransferOutcome
+    holdout_mse: float
+    rmse: float
+    gain_vs_pseudo_pct: float
+    old_task_mse_before: Optional[float]
+    old_task_mse_after: Optional[float]
+    old_task_protected: bool
+    avg_steps: float
+    parameter_count: int
+    checksum_prefix: str
+
+
+@dataclass
+class CotDistillationReport:
+    timestamp: str
+    seed: int
+    query_samples: int
+    holdout_samples: int
+    teacher_chain_mse: float
+    methods: List[CotDistillationMethodResult]
+    tampered_packet_rejected: bool
+    tampered_rejection_reason: Optional[str] = None
+
+
+@dataclass
+class CotEdgeFeedbackReport:
+    timestamp: str
+    seed: int
+    probe_samples: int
+    steady_samples: int
+    pruned_edges: List[str]
+    probe_backtrack_rate_pct: float
+    steady_backtrack_rate_pct: float
+    probe_avg_calls: float
+    steady_avg_calls: float
+    probe_mse: float
+    steady_mse: float
+    final_edges: List[ConnectionEdge] = field(default_factory=list)
 
 
 @dataclass

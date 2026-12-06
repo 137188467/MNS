@@ -1,9 +1,16 @@
 import React from 'react';
-import { CotAblationReport, ReasoningTrace } from '../mns/types';
+import {
+  CotAblationReport,
+  CotDistillationReport,
+  CotEdgeFeedbackReport,
+  ReasoningTrace,
+} from '../mns/types';
 
 interface CotReasoningViewProps {
   hierarchicalReport: CotAblationReport | null;
   selfRefineReport: CotAblationReport | null;
+  distillationReport: CotDistillationReport | null;
+  edgeFeedbackReport: CotEdgeFeedbackReport | null;
   isRunning: boolean;
   onRunAblation: () => void;
 }
@@ -136,6 +143,8 @@ const ReportTable: React.FC<{ title: string; subtitle: string; report: CotAblati
 export const CotReasoningView: React.FC<CotReasoningViewProps> = ({
   hierarchicalReport,
   selfRefineReport,
+  distillationReport,
+  edgeFeedbackReport,
   isRunning,
   onRunAblation,
 }) => {
@@ -144,10 +153,10 @@ export const CotReasoningView: React.FC<CotReasoningViewProps> = ({
       <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 className="text-base font-semibold text-slate-900">
-            结构化多步专家思维链（Structured Neural CoT MVP）
+            结构化多步专家思维链（CoT Phase 1–3：多步推理 · 轨迹蒸馏 · EMA 回溯剪枝）
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            通过显式草稿纸（Scratchpad）、步级契约校验与自动回溯，对比单步 Direct MLP（含更大参数深度基线）与多步组合/残差精修思维链。
+            覆盖显式草稿纸、步级契约回溯、KnowledgePacket(reasoning_trace) 轨迹蒸馏对比，以及步级故障联动协调器 EMA 边权自动剪枝闭环。
           </p>
         </div>
         <button
@@ -156,16 +165,150 @@ export const CotReasoningView: React.FC<CotReasoningViewProps> = ({
           onClick={onRunAblation}
           className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md whitespace-nowrap"
         >
-          {isRunning ? '正在运行 CoT 消融实验...' : '运行 CoT vs Direct 消融实验'}
+          {isRunning ? '正在运行 CoT 全流程实验...' : '运行 CoT Phase 1–3 全流程实验'}
         </button>
       </div>
 
-      {!hierarchicalReport && !selfRefineReport ? (
+      {!hierarchicalReport && !selfRefineReport && !distillationReport && !edgeFeedbackReport ? (
         <div className="bg-white border border-dashed border-slate-300 rounded-lg p-10 text-center text-xs text-slate-500">
-          点击右上角按钮即可在浏览器 CPU 中运行「分层多步复合链」与「3 步迭代残差精修链」消融对比，并查看逐样本思维链推理轨迹。
+          点击右上角按钮即可在浏览器 CPU 中运行分层复合链、迭代自精修链、CoT 轨迹蒸馏对比与步级回溯 EMA 闭环剪枝实验。
         </div>
       ) : (
         <>
+          {distillationReport && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Phase 3.1：CoT 轨迹知识包蒸馏 vs 终值伪标签蒸馏（{distillationReport.querySamples} 条同源查询）
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    教师链留出集 MSE={distillationReport.teacherChainMse.toFixed(5)} · 所有学生均携带 Replay 旧任务保护与快照回滚护栏
+                  </p>
+                </div>
+                <span
+                  className={`text-xs font-mono px-2 py-1 rounded whitespace-nowrap ${
+                    distillationReport.tamperedPacketRejected
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  {distillationReport.tamperedPacketRejected
+                    ? '✓ 中间步篡改包已被 SHA-256 拦截'
+                    : '✕ 篡改包未拦截'}
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-medium">
+                      <th className="py-2.5 px-4">学生方案</th>
+                      <th className="py-2.5 px-4">知识包类型</th>
+                      <th className="py-2.5 px-4">结果</th>
+                      <th className="py-2.5 px-4 text-right">新任务留出 MSE</th>
+                      <th className="py-2.5 px-4 text-right">相对伪标签改善</th>
+                      <th className="py-2.5 px-4 text-right">旧任务 MSE（前 → 后）</th>
+                      <th className="py-2.5 px-4 text-right">参数量</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {distillationReport.methods.map((m) => (
+                      <tr key={m.method} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-4 font-mono font-medium text-slate-900">{m.method}</td>
+                        <td className="py-2.5 px-4 font-mono text-blue-700">{m.knowledgeType}</td>
+                        <td className="py-2.5 px-4 font-medium">
+                          <span
+                            className={
+                              m.outcome === 'ACCEPTED' ? 'text-emerald-700' : 'text-amber-700'
+                            }
+                          >
+                            {m.outcome}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
+                          {m.holdoutMse.toFixed(5)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-4 text-right font-mono tabular-nums font-semibold ${
+                            m.gainVsPseudoPct > 20 ? 'text-emerald-700' : 'text-slate-600'
+                          }`}
+                        >
+                          {m.gainVsPseudoPct >= 0 ? '+' : ''}
+                          {m.gainVsPseudoPct.toFixed(2)}%
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                          {m.oldTaskMseBefore !== null && m.oldTaskMseAfter !== null
+                            ? `${m.oldTaskMseBefore.toFixed(5)} → ${m.oldTaskMseAfter.toFixed(5)}`
+                            : '—'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                          {m.parameterCount.toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {edgeFeedbackReport && (
+            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Phase 3.2：步级回溯失败联动协调器 EMA 边权剪枝闭环
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    探测期（{edgeFeedbackReport.probeSamples} 条）捕获越界故障边并惩罚 EMA 权重至阈值以下，稳态期（{edgeFeedbackReport.steadySamples} 条）自动跳过已剪枝故障专家
+                  </p>
+                </div>
+                <span className="text-xs font-mono text-emerald-700 font-semibold whitespace-nowrap">
+                  已剪枝：{edgeFeedbackReport.prunedEdges.join(', ') || '无'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                  <div className="text-slate-500">步级回溯率（探测 → 稳态）</div>
+                  <div className="text-lg font-mono font-semibold text-slate-900 mt-1">
+                    {edgeFeedbackReport.probeBacktrackRatePct.toFixed(1)}% →{' '}
+                    <span className="text-emerald-700">
+                      {edgeFeedbackReport.steadyBacktrackRatePct.toFixed(1)}%
+                    </span>
+                  </div>
+                </div>
+                <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                  <div className="text-slate-500">平均专家调用（探测 → 稳态）</div>
+                  <div className="text-lg font-mono font-semibold text-slate-900 mt-1">
+                    {edgeFeedbackReport.probeAvgCalls.toFixed(2)} →{' '}
+                    <span className="text-blue-700">
+                      {edgeFeedbackReport.steadyAvgCalls.toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+                <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                  <div className="text-slate-500">稳态期留出集 MSE</div>
+                  <div className="text-lg font-mono font-semibold text-slate-900 mt-1">
+                    {edgeFeedbackReport.steadyMse.toFixed(5)}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2 text-[11px] font-mono">
+                {edgeFeedbackReport.finalEdges.map((e) => (
+                  <span
+                    key={`${e.from}-${e.to}`}
+                    className={`px-2 py-1 rounded border ${
+                      e.active
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-800 line-through'
+                    }`}
+                  >
+                    {e.from} → {e.to} (w={e.weight.toFixed(3)})
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
           {hierarchicalReport && (
             <div className="space-y-4">
               <ReportTable

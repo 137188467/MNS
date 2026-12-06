@@ -214,7 +214,11 @@ class ExpertNetwork:
         )
 
         # 2. 知识类型与任务匹配
-        type_ok = packet.knowledge_type in ("pseudo_labels", "supervised_samples")
+        type_ok = packet.knowledge_type in (
+            "pseudo_labels",
+            "supervised_samples",
+            "reasoning_trace",
+        )
         task_ok = (packet.task_label == expected_task) if expected_task else bool(packet.task_label)
         checks.append(
             ValidationCheck(
@@ -298,6 +302,7 @@ class ExpertNetwork:
                 max_hops=packet.max_hops,
                 visited_experts=packet.visited_experts,
                 samples=packet.samples,
+                reasoning_traces=packet.reasoning_traces,
             )
             if dim_ok
             else ""
@@ -346,6 +351,52 @@ class ExpertNetwork:
         checks.append(
             ValidationCheck(name="跳数限制与环路保护", passed=guard_ok, detail=guard_detail)
         )
+
+        # 8. 思维链轨迹完整性（仅 knowledge_type == "reasoning_trace" 时强制校验）
+        if packet.knowledge_type == "reasoning_trace":
+            traces = packet.reasoning_traces
+            traces_aligned = (
+                isinstance(traces, list)
+                and len(traces) == len(packet.samples)
+                and len(traces) > 0
+            )
+            steps_ok = traces_aligned
+            consistency_ok = traces_aligned
+            if traces_aligned and traces is not None:
+                for tr, samp in zip(traces, packet.samples):
+                    if len(tr.steps) < 2 or not tr.all_steps_verified:
+                        steps_ok = False
+                        break
+                    for st in tr.steps:
+                        if not (math.isfinite(st.final_value) and abs(st.final_value) <= 3.0):
+                            steps_ok = False
+                            break
+                    if not steps_ok:
+                        break
+                    if abs(tr.final_output - samp.y) > 1e-4:
+                        consistency_ok = False
+                        break
+
+            trace_ok = traces_aligned and steps_ok and consistency_ok
+            if trace_ok:
+                trace_detail = (
+                    f"{len(traces or [])} 条已校验思维链轨迹"
+                    f"（每条 {len(traces[0].steps) if traces else 0} 步，终值与样本一致）"
+                )
+            elif not traces_aligned:
+                trace_detail = "思维链轨迹缺失或数量与样本数不匹配"
+            elif not steps_ok:
+                trace_detail = "存在未通过步级契约校验或数值越界的中间步骤"
+            else:
+                trace_detail = "思维链终值与样本标签 y 不一致"
+
+            checks.append(
+                ValidationCheck(
+                    name="思维链轨迹完整性",
+                    passed=trace_ok,
+                    detail=trace_detail,
+                )
+            )
 
         failed = next((c for c in checks if not c.passed), None)
         return PacketValidationResult(

@@ -8,6 +8,8 @@ from mns_py.cot import (
     ChainExecutor,
     ChainStepNode,
     StepCandidate,
+    run_cot_distillation_ablation,
+    run_cot_edge_feedback_ablation,
     run_hierarchical_cot_ablation,
     run_self_refine_cot_ablation,
 )
@@ -504,6 +506,39 @@ class TestMns04Suite(unittest.TestCase):
         self.assertLess(by_m["cot_self_refine"].holdout_mse, by_m["direct_mlp"].holdout_mse)
         self.assertGreater(len(report.sample_traces), 0)
         self.assertEqual(len(report.sample_traces[0].steps), 3)
+
+    def test_18_cot_trace_packet_distillation_and_tamper_guard(self) -> None:
+        report = run_cot_distillation_ablation(
+            seed=202603,
+            query_count=200 if not HAS_NUMPY else 450,
+            holdout_count=250 if not HAS_NUMPY else 800,
+            epochs=45 if not HAS_NUMPY else 80,
+        )
+        by_m = {m.method: m for m in report.methods}
+        st_pseudo = by_m["student_pseudo_mlp"]
+        st_deep = by_m["student_pseudo_deep"]
+        st_cot = by_m["student_cot_distill"]
+
+        self.assertTrue(report.tampered_packet_rejected)
+        self.assertTrue(st_cot.packet_valid)
+        self.assertEqual(st_cot.outcome, "ACCEPTED")
+        self.assertTrue(st_cot.old_task_protected)
+        self.assertLess(st_cot.holdout_mse, st_pseudo.holdout_mse)
+        self.assertLess(st_cot.holdout_mse, st_deep.holdout_mse)
+        self.assertGreater(st_cot.gain_vs_pseudo_pct, 50.0)
+
+    def test_19_cot_backtrack_feeds_ema_and_prunes_faulty_step_edge(self) -> None:
+        report = run_cot_edge_feedback_ablation(
+            seed=202603,
+            probe_count=30,
+            steady_count=120 if not HAS_NUMPY else 470,
+            epochs=40 if not HAS_NUMPY else 75,
+        )
+        self.assertIn("expert_wave_faulty_primary->step_1_wave", report.pruned_edges)
+        self.assertGreater(report.probe_backtrack_rate_pct, 0.0)
+        self.assertEqual(report.steady_backtrack_rate_pct, 0.0)
+        self.assertAlmostEqual(report.steady_avg_calls, 3.0, places=4)
+        self.assertLess(report.steady_mse, 0.015 if not HAS_NUMPY else 0.005)
 
 
 if __name__ == "__main__":

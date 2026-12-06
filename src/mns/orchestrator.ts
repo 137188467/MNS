@@ -25,6 +25,7 @@ import {
   JointInferenceReport,
   KnowledgePacket,
   MnsConfig,
+  ReasoningTrace,
   RegimeBreakdown,
   Sample,
   TransferReport,
@@ -285,6 +286,73 @@ export class CentralOrchestrator {
       edge.active = false;
       edge.prunedReason = `边权 ${edge.weight.toFixed(3)} 低于剪枝阈值 ${this.config.pruneThreshold.toFixed(2)}（${report.outcome}）`;
     }
+  }
+
+  public isEdgeActive(from: string, to: string): boolean {
+    const edge = this.edges.get(this.edgeKey(from, to));
+    return edge ? edge.active : true;
+  }
+
+  public recordCotStepFeedback(trace: ReasoningTrace): string[] {
+    const newlyPruned: string[] = [];
+    const alpha = this.config.emaAlpha;
+    const nowIso = new Date().toISOString();
+
+    for (const step of trace.steps) {
+      const targetNode = step.stepId;
+
+      for (const failedId of step.failedCandidates) {
+        const key = this.edgeKey(failedId, targetNode);
+        this.registerEdge(failedId, targetNode, 0.35);
+        const edge = this.edges.get(key)!;
+        const wasActive = edge.active;
+        edge.transfersAttempted += 1;
+        edge.transfersRolledBack += 1;
+        const reward = 0.02;
+        const failAlpha = Math.max(alpha, 0.55);
+        edge.weight = Number(((1 - failAlpha) * edge.weight + failAlpha * reward).toFixed(4));
+        edge.avgUtility = Number(
+          (
+            (edge.avgUtility * (edge.transfersAttempted - 1) + reward) /
+            edge.transfersAttempted
+          ).toFixed(4)
+        );
+        edge.lastUpdated = nowIso;
+        if (edge.weight < this.config.pruneThreshold) {
+          edge.active = false;
+          edge.prunedReason = `思维链步级回溯惩罚：边权 ${edge.weight.toFixed(3)} 低于剪枝阈值 ${this.config.pruneThreshold.toFixed(2)}（${step.fallbackReason ?? '步级契约失败'}）`;
+          if (wasActive) newlyPruned.push(key);
+        }
+      }
+
+      if (step.verified) {
+        const winKey = this.edgeKey(step.expertId, targetNode);
+        this.registerEdge(step.expertId, targetNode, 0.5);
+        const winEdge = this.edges.get(winKey)!;
+        winEdge.transfersAttempted += 1;
+        winEdge.transfersAccepted += 1;
+        const reward = 0.88;
+        const posAlpha = Math.min(alpha, 0.2);
+        winEdge.weight = Number(((1 - posAlpha) * winEdge.weight + posAlpha * reward).toFixed(4));
+        winEdge.avgUtility = Number(
+          (
+            (winEdge.avgUtility * (winEdge.transfersAttempted - 1) + reward) /
+            winEdge.transfersAttempted
+          ).toFixed(4)
+        );
+        winEdge.lastUpdated = nowIso;
+      }
+    }
+
+    return newlyPruned;
+  }
+
+  public applyCotTracesToGraph(traces: ReasoningTrace[]): string[] {
+    const pruned: string[] = [];
+    for (const tr of traces) {
+      pruned.push(...this.recordCotStepFeedback(tr));
+    }
+    return pruned;
   }
 
   public transferKnowledge(params: {

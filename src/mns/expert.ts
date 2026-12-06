@@ -236,7 +236,9 @@ export class ExpertNetwork {
 
     // 2. 知识类型与任务匹配校验
     const typeOk =
-      packet.knowledgeType === 'pseudo_labels' || packet.knowledgeType === 'supervised_samples';
+      packet.knowledgeType === 'pseudo_labels' ||
+      packet.knowledgeType === 'supervised_samples' ||
+      packet.knowledgeType === 'reasoning_trace';
     const taskOk = expectedTask ? packet.taskLabel === expectedTask : Boolean(packet.taskLabel);
     checks.push({
       name: '知识类型与任务匹配',
@@ -321,6 +323,7 @@ export class ExpertNetwork {
           maxHops: packet.maxHops,
           visitedExperts: packet.visitedExperts,
           samples: packet.samples,
+          reasoningTraces: packet.reasoningTraces,
         })
       : '';
     const checksumOk = Boolean(recomputed) && recomputed === packet.checksum;
@@ -355,6 +358,48 @@ export class ExpertNetwork {
                 ? `知识包 ${packet.packetId} 已处理过`
                 : '来源链元数据不完整',
     });
+
+    // 8. 思维链轨迹完整性（仅 knowledgeType === 'reasoning_trace' 时强制校验）
+    if (packet.knowledgeType === 'reasoning_trace') {
+      const traces = packet.reasoningTraces;
+      const tracesAligned =
+        Array.isArray(traces) && traces.length === packet.samples.length && traces.length > 0;
+      let stepsOk = tracesAligned;
+      let consistencyOk = tracesAligned;
+      if (tracesAligned && traces) {
+        for (let i = 0; i < traces.length; i++) {
+          const tr = traces[i];
+          const samp = packet.samples[i];
+          if (tr.steps.length < 2 || !tr.allStepsVerified) {
+            stepsOk = false;
+            break;
+          }
+          for (const st of tr.steps) {
+            if (!Number.isFinite(st.finalValue) || Math.abs(st.finalValue) > 3.0) {
+              stepsOk = false;
+              break;
+            }
+          }
+          if (!stepsOk) break;
+          if (Math.abs(tr.finalOutput - samp.y) > 1e-4) {
+            consistencyOk = false;
+            break;
+          }
+        }
+      }
+      const traceOk = tracesAligned && stepsOk && consistencyOk;
+      checks.push({
+        name: '思维链轨迹完整性',
+        passed: traceOk,
+        detail: traceOk
+          ? `${traces?.length ?? 0} 条已校验思维链轨迹（每条 ${traces?.[0]?.steps.length ?? 0} 步，终值与样本一致）`
+          : !tracesAligned
+            ? '思维链轨迹缺失或数量与样本数不匹配'
+            : !stepsOk
+              ? '存在未通过步级契约校验或数值越界的中间步骤'
+              : '思维链终值与样本标签 y 不一致',
+      });
+    }
 
     const failed = checks.find((c) => !c.passed);
     return {

@@ -1,14 +1,23 @@
+import { computePacketChecksum } from './crypto';
+import { evaluateOldTask } from './datasets';
 import { ExpertNetwork } from './expert';
 import { MultiExpertInferenceEngine, countCoordinateOverlap } from './inference';
 import { createSeededRng } from './mlp';
+import { CentralOrchestrator } from './orchestrator';
 import {
   CotAblationReport,
+  CotDistillationMethodResult,
+  CotDistillationReport,
+  CotEdgeFeedbackReport,
   CotMethodResult,
   InferenceStrategy,
+  KnowledgePacket,
   ReasoningStep,
   ReasoningTrace,
   Sample,
   StepContract,
+  TaskId,
+  TransferOutcome,
   VectorSample,
 } from './types';
 
@@ -67,13 +76,19 @@ function invokeCandidate(
 export class ChainExecutor {
   public readonly chainId: string;
   public readonly steps: ChainStepNode[];
+  private readonly isCandidateActive?: (candidateId: string, stepId: string) => boolean;
 
-  constructor(chainId: string, steps: ChainStepNode[]) {
+  constructor(
+    chainId: string,
+    steps: ChainStepNode[],
+    options: { isCandidateActive?: (candidateId: string, stepId: string) => boolean } = {}
+  ) {
     if (steps.length === 0) {
       throw new Error('ChainExecutor requires at least one step.');
     }
     this.chainId = chainId;
     this.steps = [...steps];
+    this.isCandidateActive = options.isCandidateActive;
   }
 
   private validateValue(
@@ -111,9 +126,15 @@ export class ChainExecutor {
       let verified = false;
       let backtracked = false;
       let fallbackReason: string | null = null;
+      const failedCandidates: string[] = [];
 
-      for (let cIdx = 0; cIdx < node.candidates.length; cIdx++) {
-        const cand = node.candidates[cIdx];
+      const filtered = this.isCandidateActive
+        ? node.candidates.filter((c) => this.isCandidateActive!(c.candidateId, contract.stepId))
+        : node.candidates;
+      const activeCandidates = filtered.length > 0 ? filtered : node.candidates;
+
+      for (let cIdx = 0; cIdx < activeCandidates.length; cIdx++) {
+        const cand = activeCandidates[cIdx];
         const invoked = invokeCandidate(cand, inputValues);
         stepCalls += invoked.calls;
         const finalVal = contract.combineWithKey
@@ -133,6 +154,7 @@ export class ChainExecutor {
           break;
         }
 
+        failedCandidates.push(cand.candidateId);
         if (fallbackReason === null) {
           fallbackReason = `${invoked.expertId}: ${check.reason}`;
         }
@@ -168,6 +190,7 @@ export class ChainExecutor {
         backtracked,
         fallbackReason,
         latencyUs: Number(stepLatencyUs.toFixed(2)),
+        failedCandidates,
       });
     }
 
@@ -741,5 +764,637 @@ export function runSelfRefineCotAblation(
     holdoutSamples: holdoutCount,
     methods: [resDirect, resDeep, resDraft, resRefine],
     sampleTraces: traces,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: CoT Trace KnowledgePacket Distillation & EMA Backtrack Pruning
+// ---------------------------------------------------------------------------
+
+export function emitCotKnowledgePacket(params: {
+  teacherChain: ChainExecutor;
+  sourceExpertId: string;
+  targetExpertId: string;
+  taskLabel: TaskId;
+  queryInputs: Array<[number, number]>;
+  includeTraces?: boolean;
+  modelVersion?: string;
+  maxHops?: number;
+  packetId?: string;
+}): KnowledgePacket {
+  const includeTraces = params.includeTraces ?? true;
+  const modelVersion = params.modelVersion ?? 'v1.0.0-cot';
+  const maxHops = params.maxHops ?? 3;
+  const createdAt = new Date().toISOString();
+  const packetId =
+    params.packetId ??
+    `pkt_${includeTraces ? 'cot' : 'pseudo'}_${params.sourceExpertId}_to_${params.targetExpertId}_1`;
+
+  const traces = params.queryInputs.map((pt) =>
+    params.teacherChain.run({ x1: pt[0], x2: pt[1] })
+  );
+  const samples: Sample[] = params.queryInputs.map((pt, idx) => ({
+    x: [pt[0], pt[1]],
+    y: traces[idx].finalOutput,
+  }));
+  const knowledgeType = includeTraces ? 'reasoning_trace' : 'pseudo_labels';
+  const attachedTraces = includeTraces ? traces : undefined;
+
+  const checksum = computePacketChecksum({
+    packetId,
+    sourceExpertId: params.sourceExpertId,
+    targetExpertId: params.targetExpertId,
+    modelVersion,
+    parentKnowledgeId: null,
+    knowledgeType,
+    taskLabel: params.taskLabel,
+    createdAt,
+    hopCount: 1,
+    maxHops,
+    visitedExperts: [params.sourceExpertId],
+    samples,
+    reasoningTraces: attachedTraces,
+  });
+
+  return {
+    packetId,
+    sourceExpertId: params.sourceExpertId,
+    targetExpertId: params.targetExpertId,
+    modelVersion,
+    parentKnowledgeId: null,
+    provenanceChain: [
+      {
+        expertId: params.sourceExpertId,
+        packetId,
+        modelVersion,
+        hop: 1,
+        taskLabel: params.taskLabel,
+        createdAt,
+        checksum,
+      },
+    ],
+    knowledgeType,
+    taskLabel: params.taskLabel,
+    createdAt,
+    hopCount: 1,
+    maxHops,
+    visitedExperts: [params.sourceExpertId],
+    samples,
+    checksum,
+    reasoningTraces: attachedTraces,
+  };
+}
+
+function generateLegacyAffineSamples(count: number, seed: number): Sample[] {
+  const rng = createSeededRng(seed);
+  const out: Sample[] = [];
+  for (let i = 0; i < count; i++) {
+    const x1 = -2.0 + rng() * 0.9;
+    const x2 = -1.0 + rng() * 2.0;
+    out.push({ x: [x1, x2], y: evaluateOldTask('linear_affine', [x1, x2]) });
+  }
+  return out;
+}
+
+function trainHierarchicalTeacherChain(
+  seed: number,
+  specialistTrainCount = 750,
+  e2eTrainCount = 300,
+  epochs = 75
+): {
+  chain: ChainExecutor;
+  eWave: ExpertNetwork;
+  eQuad: ExpertNetwork;
+  eSynth: ExpertNetwork;
+} {
+  const specWavePts = sample2dPoints(specialistTrainCount, seed + 4001);
+  const specQuadPts = sample2dPoints(specialistTrainCount, seed + 4002);
+  const synthPts = sample2dPoints(e2eTrainCount, seed + 4003);
+
+  const eWave = new ExpertNetwork({
+    expertId: 'teacher_wave',
+    role: 'teacher',
+    primaryTask: 'sin_cos_wave',
+    oldTask: null,
+    layerSizes: [2, 32, 32, 1],
+    seed: seed + 410,
+  });
+  eWave.trainLocal(
+    specWavePts.map((pt) => ({ x: pt, y: evalWaveConcept(pt[0], pt[1]) })),
+    epochs,
+    0.015,
+    seed + 411,
+    undefined,
+    'cosine'
+  );
+
+  const eQuad = new ExpertNetwork({
+    expertId: 'teacher_quad',
+    role: 'student_relay',
+    primaryTask: 'quadratic_mix',
+    oldTask: null,
+    layerSizes: [2, 32, 32, 1],
+    seed: seed + 420,
+  });
+  eQuad.trainLocal(
+    specQuadPts.map((pt) => ({ x: pt, y: evalQuadConcept(pt[0], pt[1]) })),
+    epochs,
+    0.015,
+    seed + 421,
+    undefined,
+    'cosine'
+  );
+
+  const synthGt: Sample[] = synthPts.map((p) => {
+    const s1 = evalWaveConcept(p[0], p[1]);
+    const s2 = evalQuadConcept(p[0], p[1]);
+    return { x: [s1, s2], y: evalHierarchicalTarget(s1, s2) };
+  });
+  const synthPred: Sample[] = synthPts.map((p) => ({
+    x: [eWave.predict(p), eQuad.predict(p)],
+    y: evalHierarchicalTarget(evalWaveConcept(p[0], p[1]), evalQuadConcept(p[0], p[1])),
+  }));
+
+  const eSynth = new ExpertNetwork({
+    expertId: 'teacher_synth',
+    role: 'student_leaf',
+    primaryTask: 'multiply',
+    oldTask: null,
+    layerSizes: [2, 32, 32, 1],
+    seed: seed + 430,
+  });
+  eSynth.trainLocal([...synthGt, ...synthPred], epochs, 0.015, seed + 431, undefined, 'cosine');
+
+  const chain = new ChainExecutor('teacher_hierarchical_chain', [
+    {
+      contract: {
+        stepId: 'step_1_wave',
+        description: '教师计算正余弦中间态 s1',
+        inputKeys: ['x1', 'x2'],
+        outputKey: 's1',
+        valueRange: [-1.15, 1.15],
+      },
+      candidates: [{ candidateId: 'teacher_wave', predictor: eWave }],
+    },
+    {
+      contract: {
+        stepId: 'step_2_quad',
+        description: '教师计算二次混合中间态 s2',
+        inputKeys: ['x1', 'x2'],
+        outputKey: 's2',
+        valueRange: [-1.25, 1.25],
+      },
+      candidates: [{ candidateId: 'teacher_quad', predictor: eQuad }],
+    },
+    {
+      contract: {
+        stepId: 'step_3_synth',
+        description: '教师基于 (s1, s2) 合成终值 y',
+        inputKeys: ['s1', 's2'],
+        outputKey: 'y',
+        valueRange: [-2.5, 2.5],
+      },
+      candidates: [{ candidateId: 'teacher_synth', predictor: eSynth }],
+    },
+  ]);
+
+  return { chain, eWave, eQuad, eSynth };
+}
+
+export function runCotDistillationAblation(
+  options: {
+    seed?: number;
+    queryCount?: number;
+    holdoutCount?: number;
+    epochs?: number;
+    replayRatio?: number;
+  } = {}
+): CotDistillationReport {
+  const seed = options.seed ?? 202603;
+  const queryCount = options.queryCount ?? 300;
+  const holdoutCount = options.holdoutCount ?? 600;
+  const epochs = options.epochs ?? 85;
+  const replayRatio = options.replayRatio ?? 0.45;
+
+  const { chain: teacherChain } = trainHierarchicalTeacherChain(seed, 850, 350, epochs);
+  const queryPts = sample2dPoints(queryCount, seed + 4101);
+  const holdoutPts = sample2dPoints(holdoutCount, seed + 4102);
+
+  const holdoutSamples: Sample[] = holdoutPts.map((pt) => ({
+    x: pt,
+    y: evalHierarchicalTarget(evalWaveConcept(pt[0], pt[1]), evalQuadConcept(pt[0], pt[1])),
+  }));
+  const oldTrain = generateLegacyAffineSamples(400, seed + 4103);
+  const oldHoldout = generateLegacyAffineSamples(300, seed + 4104);
+
+  let teacherSqErr = 0;
+  for (const s of holdoutSamples) {
+    const diff = teacherChain.run({ x1: s.x[0], x2: s.x[1] }).finalOutput - s.y;
+    teacherSqErr += diff * diff;
+  }
+  const teacherChainMse = teacherSqErr / holdoutSamples.length;
+
+  const pseudoPktMlp = emitCotKnowledgePacket({
+    teacherChain,
+    sourceExpertId: 'teacher_chain',
+    targetExpertId: 'student_pseudo_mlp',
+    taskLabel: 'sin_cos_wave',
+    queryInputs: queryPts,
+    includeTraces: false,
+  });
+  const pseudoPktDeep = emitCotKnowledgePacket({
+    teacherChain,
+    sourceExpertId: 'teacher_chain',
+    targetExpertId: 'student_pseudo_deep',
+    taskLabel: 'sin_cos_wave',
+    queryInputs: queryPts,
+    includeTraces: false,
+  });
+  const tracePkt = emitCotKnowledgePacket({
+    teacherChain,
+    sourceExpertId: 'teacher_chain',
+    targetExpertId: 'student_cot_step2',
+    taskLabel: 'sin_cos_wave',
+    queryInputs: queryPts,
+    includeTraces: true,
+  });
+
+  if (countCoordinateOverlap(pseudoPktMlp.samples, holdoutSamples) !== 0) {
+    throw new Error('Query/Holdout overlap detected in CoT distillation benchmark.');
+  }
+
+  const stPseudo = new ExpertNetwork({
+    expertId: 'student_pseudo_mlp',
+    role: 'student_relay',
+    primaryTask: 'sin_cos_wave',
+    oldTask: 'linear_affine',
+    layerSizes: [2, 32, 32, 1],
+    seed: seed + 510,
+  });
+  stPseudo.loadOldTaskMemory(oldTrain);
+  stPseudo.trainLocal(oldTrain, 45, 0.014, seed + 511, undefined, 'cosine');
+  const repPseudo = stPseudo.receiveAndLearn(pseudoPktMlp, {
+    newTaskHoldout: holdoutSamples,
+    oldTaskHoldout: oldHoldout,
+    epochs,
+    replayEnabled: true,
+    replayRatio,
+    maxForgettingRatio: 0.6,
+    forgettingAbsTolerance: 0.012,
+    minImprovementRatio: 0.1,
+    lrDecay: 'cosine',
+    seed: seed + 512,
+  });
+
+  const stDeep = new ExpertNetwork({
+    expertId: 'student_pseudo_deep',
+    role: 'student_relay',
+    primaryTask: 'sin_cos_wave',
+    oldTask: 'linear_affine',
+    layerSizes: [2, 48, 48, 32, 1],
+    seed: seed + 520,
+  });
+  stDeep.loadOldTaskMemory(oldTrain);
+  stDeep.trainLocal(oldTrain, 45, 0.012, seed + 521, undefined, 'cosine');
+  const repDeep = stDeep.receiveAndLearn(pseudoPktDeep, {
+    newTaskHoldout: holdoutSamples,
+    oldTaskHoldout: oldHoldout,
+    epochs,
+    replayEnabled: true,
+    replayRatio,
+    maxForgettingRatio: 0.6,
+    forgettingAbsTolerance: 0.012,
+    minImprovementRatio: 0.1,
+    lrDecay: 'cosine',
+    seed: seed + 522,
+  });
+
+  const stS1 = new ExpertNetwork({
+    expertId: 'student_cot_step1',
+    role: 'student_relay',
+    primaryTask: 'sin_cos_wave',
+    oldTask: null,
+    layerSizes: [2, 32, 32, 1],
+    seed: seed + 530,
+  });
+  const stS2 = new ExpertNetwork({
+    expertId: 'student_cot_step2',
+    role: 'student_relay',
+    primaryTask: 'quadratic_mix',
+    oldTask: 'linear_affine',
+    layerSizes: [2, 32, 32, 1],
+    seed: seed + 540,
+  });
+  stS2.loadOldTaskMemory(oldTrain);
+  stS2.trainLocal(oldTrain, 45, 0.014, seed + 541, undefined, 'cosine');
+
+  const stS3 = new ExpertNetwork({
+    expertId: 'student_cot_step3',
+    role: 'student_leaf',
+    primaryTask: 'multiply',
+    oldTask: null,
+    layerSizes: [2, 32, 32, 1],
+    seed: seed + 550,
+  });
+
+  // Security check: tamper with intermediate step s1 without modifying final y
+  const tamperedPkt: KnowledgePacket = {
+    ...tracePkt,
+    reasoningTraces: tracePkt.reasoningTraces?.map((tr, i) =>
+      i === 0
+        ? {
+            ...tr,
+            steps: tr.steps.map((st, sIdx) =>
+              sIdx === 0 ? { ...st, finalValue: st.finalValue + 0.25 } : st
+            ),
+          }
+        : tr
+    ),
+  };
+  const tamperedVal = stS2.validateKnowledgePacket(tamperedPkt, 'sin_cos_wave');
+
+  const traceVal = stS2.validateKnowledgePacket(tracePkt, 'sin_cos_wave');
+  const oldBeforeCot = stS2.evaluateMse(oldHoldout);
+  const snapS1 = stS1.createSnapshot();
+  const snapS2 = stS2.createSnapshot();
+  const snapS3 = stS3.createSnapshot();
+
+  const studentChain = new ChainExecutor('student_cot_distilled_chain', [
+    {
+      contract: {
+        stepId: 'step_1_wave',
+        description: '学生蒸馏 s1',
+        inputKeys: ['x1', 'x2'],
+        outputKey: 's1',
+        valueRange: [-1.15, 1.15],
+      },
+      candidates: [{ candidateId: 'student_cot_step1', predictor: stS1 }],
+    },
+    {
+      contract: {
+        stepId: 'step_2_quad',
+        description: '学生蒸馏 s2',
+        inputKeys: ['x1', 'x2'],
+        outputKey: 's2',
+        valueRange: [-1.25, 1.25],
+      },
+      candidates: [{ candidateId: 'student_cot_step2', predictor: stS2 }],
+    },
+    {
+      contract: {
+        stepId: 'step_3_synth',
+        description: '学生蒸馏 y',
+        inputKeys: ['s1', 's2'],
+        outputKey: 'y',
+        valueRange: [-2.5, 2.5],
+      },
+      candidates: [{ candidateId: 'student_cot_step3', predictor: stS3 }],
+    },
+  ]);
+
+  const evalChainMse = () => {
+    let sq = 0;
+    for (const s of holdoutSamples) {
+      const diff = studentChain.run({ x1: s.x[0], x2: s.x[1] }).finalOutput - s.y;
+      sq += diff * diff;
+    }
+    return sq / holdoutSamples.length;
+  };
+  const mseBeforeCot = evalChainMse();
+
+  let cotOutcome: TransferOutcome = 'REJECTED_VALIDATION';
+  let cotHoldoutMse = mseBeforeCot;
+  let oldAfterCot = oldBeforeCot;
+
+  if (traceVal.valid && tracePkt.reasoningTraces) {
+    const traces = tracePkt.reasoningTraces;
+    const s1Targets: Sample[] = tracePkt.samples.map((samp, idx) => ({
+      x: [samp.x[0], samp.x[1]],
+      y: traces[idx].scratchpad.s1,
+    }));
+    const s2Targets: Sample[] = tracePkt.samples.map((samp, idx) => ({
+      x: [samp.x[0], samp.x[1]],
+      y: traces[idx].scratchpad.s2,
+    }));
+
+    const replayCount = Math.max(
+      1,
+      Math.round((s2Targets.length * replayRatio) / Math.max(0.05, 1 - replayRatio))
+    );
+    const rngR = createSeededRng(seed + 543);
+    const replaySubset: Sample[] = [];
+    for (let i = 0; i < replayCount; i++) {
+      replaySubset.push(oldTrain[Math.floor(rngR() * oldTrain.length)]);
+    }
+
+    stS1.trainLocal(s1Targets, epochs, 0.015, seed + 534, undefined, 'cosine');
+    stS2.trainLocal([...s2Targets, ...replaySubset], epochs, 0.012, seed + 544, undefined, 'cosine');
+
+    const s3Teacher: Sample[] = traces.map((tr) => ({
+      x: [tr.scratchpad.s1, tr.scratchpad.s2],
+      y: tr.finalOutput,
+    }));
+    const s3Student: Sample[] = tracePkt.samples.map((samp, idx) => ({
+      x: [stS1.predict(samp.x), stS2.predict(samp.x)],
+      y: traces[idx].finalOutput,
+    }));
+    stS3.trainLocal([...s3Teacher, ...s3Student], epochs, 0.015, seed + 554, undefined, 'cosine');
+
+    cotHoldoutMse = evalChainMse();
+    oldAfterCot = stS2.evaluateMse(oldHoldout);
+
+    const improvedOk = cotHoldoutMse <= mseBeforeCot * 0.9;
+    const forgettingOk = oldAfterCot <= oldBeforeCot * 1.6 + 0.012;
+    if (improvedOk && forgettingOk) {
+      cotOutcome = 'ACCEPTED';
+    } else {
+      stS1.restoreSnapshot(snapS1);
+      stS2.restoreSnapshot(snapS2);
+      stS3.restoreSnapshot(snapS3);
+      cotOutcome = 'ROLLED_BACK';
+      cotHoldoutMse = mseBeforeCot;
+      oldAfterCot = oldBeforeCot;
+    }
+  }
+
+  const refMse = repPseudo.newTaskMseAfter;
+  const gain = (m: number) => (refMse > 0 ? ((refMse - m) / refMse) * 100 : 0);
+
+  const methods: CotDistillationMethodResult[] = [
+    {
+      method: 'student_pseudo_mlp',
+      knowledgeType: 'pseudo_labels',
+      packetValid: repPseudo.validation.valid,
+      outcome: repPseudo.outcome,
+      holdoutMse: repPseudo.newTaskMseAfter,
+      rmse: Math.sqrt(repPseudo.newTaskMseAfter),
+      gainVsPseudoPct: 0,
+      oldTaskMseBefore: repPseudo.oldTaskMseBefore,
+      oldTaskMseAfter: repPseudo.oldTaskMseAfter,
+      oldTaskProtected:
+        repPseudo.oldTaskMseAfter !== null &&
+        repPseudo.oldTaskMseBefore !== null &&
+        repPseudo.oldTaskMseAfter <= repPseudo.oldTaskMseBefore * 1.6 + 0.012,
+      avgSteps: 1,
+      parameterCount: stPseudo.getParameterCount(),
+      checksumPrefix: pseudoPktMlp.checksum.slice(0, 12),
+    },
+    {
+      method: 'student_pseudo_deep',
+      knowledgeType: 'pseudo_labels',
+      packetValid: repDeep.validation.valid,
+      outcome: repDeep.outcome,
+      holdoutMse: repDeep.newTaskMseAfter,
+      rmse: Math.sqrt(repDeep.newTaskMseAfter),
+      gainVsPseudoPct: gain(repDeep.newTaskMseAfter),
+      oldTaskMseBefore: repDeep.oldTaskMseBefore,
+      oldTaskMseAfter: repDeep.oldTaskMseAfter,
+      oldTaskProtected:
+        repDeep.oldTaskMseAfter !== null &&
+        repDeep.oldTaskMseBefore !== null &&
+        repDeep.oldTaskMseAfter <= repDeep.oldTaskMseBefore * 1.6 + 0.012,
+      avgSteps: 1,
+      parameterCount: stDeep.getParameterCount(),
+      checksumPrefix: pseudoPktDeep.checksum.slice(0, 12),
+    },
+    {
+      method: 'student_cot_distill',
+      knowledgeType: 'reasoning_trace',
+      packetValid: traceVal.valid,
+      outcome: cotOutcome,
+      holdoutMse: cotHoldoutMse,
+      rmse: Math.sqrt(cotHoldoutMse),
+      gainVsPseudoPct: gain(cotHoldoutMse),
+      oldTaskMseBefore: oldBeforeCot,
+      oldTaskMseAfter: oldAfterCot,
+      oldTaskProtected: oldAfterCot <= oldBeforeCot * 1.6 + 0.012,
+      avgSteps: 3,
+      parameterCount:
+        stS1.getParameterCount() + stS2.getParameterCount() + stS3.getParameterCount(),
+      checksumPrefix: tracePkt.checksum.slice(0, 12),
+    },
+  ];
+
+  return {
+    timestamp: new Date().toISOString(),
+    seed,
+    querySamples: queryCount,
+    holdoutSamples: holdoutCount,
+    teacherChainMse,
+    methods,
+    tamperedPacketRejected: !tamperedVal.valid,
+    tamperedRejectionReason: tamperedVal.rejectionReason,
+  };
+}
+
+export function runCotEdgeFeedbackAblation(
+  options: {
+    seed?: number;
+    probeCount?: number;
+    steadyCount?: number;
+    epochs?: number;
+  } = {}
+): CotEdgeFeedbackReport {
+  const seed = options.seed ?? 202603;
+  const probeCount = options.probeCount ?? 30;
+  const steadyCount = options.steadyCount ?? 370;
+  const epochs = options.epochs ?? 70;
+
+  const { eWave, eQuad, eSynth } = trainHierarchicalTeacherChain(seed, 700, 280, epochs);
+  const allPts = sample2dPoints(probeCount + steadyCount, seed + 4201);
+  const allSamples: Sample[] = allPts.map((pt) => ({
+    x: pt,
+    y: evalHierarchicalTarget(evalWaveConcept(pt[0], pt[1]), evalQuadConcept(pt[0], pt[1])),
+  }));
+  const probeSamples = allSamples.slice(0, probeCount);
+  const steadySamples = allSamples.slice(probeCount);
+
+  const orch = new CentralOrchestrator({
+    taskLabel: 'sin_cos_wave',
+    seed,
+    pruneThreshold: 0.25,
+  });
+  orch.registerEdge('expert_wave_faulty_primary', 'step_1_wave', 0.35);
+  orch.registerEdge('teacher_wave', 'step_1_wave', 0.5);
+
+  const adaptiveChain = new ChainExecutor(
+    'adaptive_ema_cot_chain',
+    [
+      {
+        contract: {
+          stepId: 'step_1_wave',
+          description: '自适应门控 s1',
+          inputKeys: ['x1', 'x2'],
+          outputKey: 's1',
+          valueRange: [-1.15, 1.15],
+        },
+        candidates: [
+          {
+            candidateId: 'expert_wave_faulty_primary',
+            predictor: (vec) => (vec[0] > 0.2 ? 4.75 : eWave.predict(vec)),
+          },
+          { candidateId: 'teacher_wave', predictor: eWave },
+        ],
+      },
+      {
+        contract: {
+          stepId: 'step_2_quad',
+          description: '计算二次概念 s2',
+          inputKeys: ['x1', 'x2'],
+          outputKey: 's2',
+          valueRange: [-1.25, 1.25],
+        },
+        candidates: [{ candidateId: 'teacher_quad', predictor: eQuad }],
+      },
+      {
+        contract: {
+          stepId: 'step_3_synth',
+          description: '合成最终输出 y',
+          inputKeys: ['s1', 's2'],
+          outputKey: 'y',
+          valueRange: [-2.5, 2.5],
+        },
+        candidates: [{ candidateId: 'teacher_synth', predictor: eSynth }],
+      },
+    ],
+    { isCandidateActive: (from, to) => orch.isEdgeActive(from, to) }
+  );
+
+  const prunedEdges: string[] = [];
+  const runPhase = (samples: Sample[]) => {
+    let sq = 0;
+    let bt = 0;
+    let calls = 0;
+    for (const s of samples) {
+      const tr = adaptiveChain.run({ x1: s.x[0], x2: s.x[1] });
+      prunedEdges.push(...orch.recordCotStepFeedback(tr));
+      const diff = tr.finalOutput - s.y;
+      sq += diff * diff;
+      calls += tr.totalExpertCalls;
+      if (tr.backtrackCount > 0) bt += 1;
+    }
+    const n = Math.max(1, samples.length);
+    return { mse: sq / n, btPct: (bt / n) * 100, avgCalls: calls / n };
+  };
+
+  const probe = runPhase(probeSamples);
+  const steady = runPhase(steadySamples);
+  const finalEdges = orch
+    .getConnections()
+    .filter((e) => e.to === 'step_1_wave' || e.to === 'step_2_quad' || e.to === 'step_3_synth');
+
+  return {
+    timestamp: new Date().toISOString(),
+    seed,
+    probeSamples: probeSamples.length,
+    steadySamples: steadySamples.length,
+    prunedEdges,
+    probeBacktrackRatePct: Number(probe.btPct.toFixed(2)),
+    steadyBacktrackRatePct: Number(steady.btPct.toFixed(2)),
+    probeAvgCalls: Number(probe.avgCalls.toFixed(3)),
+    steadyAvgCalls: Number(steady.avgCalls.toFixed(3)),
+    probeMse: probe.mse,
+    steadyMse: steady.mse,
+    finalEdges,
   };
 }

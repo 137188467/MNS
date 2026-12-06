@@ -32,6 +32,7 @@ from .types import (
     JointInferenceReport,
     KnowledgePacket,
     MnsConfig,
+    ReasoningTrace,
     RegimeBreakdown,
     Sample,
     TransferReport,
@@ -234,6 +235,75 @@ class CentralOrchestrator:
             edge.pruned_reason = (
                 f"边权 {edge.weight:.3f} 低于剪枝阈值 {self.config.prune_threshold:.2f}（{report.outcome}）"
             )
+
+    def is_edge_active(self, from_expert: str, to_expert: str) -> bool:
+        edge = self._edges.get(f"{from_expert}->{to_expert}")
+        return True if edge is None else edge.active
+
+    def record_cot_step_feedback(self, trace: ReasoningTrace) -> List[str]:
+        """
+        Phase 3 Closed-Loop CoT Feedback:
+        Updates EMA edge weights from step-level verification / backtracking outcomes.
+        Failed step candidates are penalized and pruned when weight < prune_threshold;
+        verified step winners gain reliability weight.
+        """
+        newly_pruned: List[str] = []
+        alpha = self.config.ema_alpha
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        for step in trace.steps:
+            target_node = step.step_id
+
+            for failed_id in step.failed_candidates:
+                key = f"{failed_id}->{target_node}"
+                self.register_edge(failed_id, target_node, 0.35)
+                edge = self._edges[key]
+                was_active = edge.active
+                edge.transfers_attempted += 1
+                edge.transfers_rolled_back += 1
+                reward = 0.02
+                # Asymmetric trust decay: hard StepContract violations penalize weight faster
+                # than normal successes boost it, preventing intermittent faults from masking failures.
+                fail_alpha = max(alpha, 0.55)
+                edge.weight = round((1.0 - fail_alpha) * edge.weight + fail_alpha * reward, 4)
+                edge.avg_utility = round(
+                    (edge.avg_utility * (edge.transfers_attempted - 1) + reward)
+                    / edge.transfers_attempted,
+                    4,
+                )
+                edge.last_updated = now_iso
+                if edge.weight < self.config.prune_threshold:
+                    edge.active = False
+                    edge.pruned_reason = (
+                        f"思维链步级回溯惩罚：边权 {edge.weight:.3f} 低于剪枝阈值 "
+                        f"{self.config.prune_threshold:.2f}（{step.fallback_reason or '步级契约失败'}）"
+                    )
+                    if was_active:
+                        newly_pruned.append(key)
+
+            if step.verified:
+                win_key = f"{step.expert_id}->{target_node}"
+                self.register_edge(step.expert_id, target_node, 0.5)
+                win_edge = self._edges[win_key]
+                win_edge.transfers_attempted += 1
+                win_edge.transfers_accepted += 1
+                reward = 0.88
+                pos_alpha = min(alpha, 0.20)
+                win_edge.weight = round((1.0 - pos_alpha) * win_edge.weight + pos_alpha * reward, 4)
+                win_edge.avg_utility = round(
+                    (win_edge.avg_utility * (win_edge.transfers_attempted - 1) + reward)
+                    / win_edge.transfers_attempted,
+                    4,
+                )
+                win_edge.last_updated = now_iso
+
+        return newly_pruned
+
+    def apply_cot_traces_to_graph(self, traces: Sequence[ReasoningTrace]) -> List[str]:
+        pruned: List[str] = []
+        for tr in traces:
+            pruned.extend(self.record_cot_step_feedback(tr))
+        return pruned
 
     def transfer_knowledge(
         self,

@@ -9,7 +9,7 @@ MNS 是一个 CPU 优先的多专家神经网络实验项目，包含浏览器�
 - **受控学习**：学生模型可混合旧任务 Replay 样本；训练前保存快照，评估不达标时回滚。
 - **来源溯源与动态路由**：记录多跳迁移来源，根据迁移效用更新连接权重，并剪除低效连接。
 - **专家组合与联合推理**：通过共享输出契约与 `MultiExpertInferenceEngine`，在独立校准集上自动校准输入条件门控，支持固定权重、全专家软门控、稀疏 Top-1 与 Top-2 路由，并在多任务与多种子上对比误差、调用次数和延迟。
-- **结构化多步思维链（CoT）**：通过 `StepContract` 与 `ChainExecutor` 在显式草稿纸（Scratchpad）上编排多步专家协作推理，支持步级契约校验、越界自动回溯与残差迭代精修。
+- **结构化多步思维链（CoT）**：通过 `StepContract` 与 `ChainExecutor` 在显式草稿纸（Scratchpad）上编排多步专家协作推理，支持步级契约校验、越界自动回溯、残差迭代精修、`KnowledgePacket(reasoning_trace)` 轨迹蒸馏及步级回溯联动协调器 EMA 边权自动剪枝。
 - **实验界面**：查看训练、迁移、拓扑、数据集、遥测结果和自动化测试。
 
 ## 项目结构
@@ -64,10 +64,11 @@ python -m mns_py.train_and_eval --task multiply
 python -m mns_py.benchmark_mns05
 ```
 
-运行结构化思维链（CoT）5 种子消融实验（分层复合链 + 迭代残差精修链）：
+运行结构化思维链（CoT）5 种子消融实验（Phase 1–2 复合/精修链 + Phase 3 轨迹蒸馏与 EMA 闭环剪枝）：
 
 ```bash
 python -m mns_py.benchmark_cot
+python -m mns_py.benchmark_cot_phase3
 ```
 
 支持的任务标签为 `multiply`、`quadratic_mix` 和 `sin_cos_wave`。可用 `--help` 查看训练轮数、随机种子、学习率调度和产物目录等选项。默认实验产物写入 `artifacts/`。
@@ -85,12 +86,12 @@ python -m pytest -v mns_py/test_mns.py
 
 | 检查 | 结果 |
 | --- | --- |
-| TypeScript 自动测试 | 17/17 通过 |
-| Python pytest（`.venv` + NumPy 2.5.5） | 17/17 通过，27.04 秒 |
+| TypeScript 自动测试 | 19/19 通过 |
+| Python pytest（`.venv` + NumPy 2.5.5） | 19/19 通过，37.19 秒 |
 | TypeScript 类型检查 | 通过 |
 | Vite 生产构建 | 通过；Vite 对配置中的 `__dirname` 发出兼容性提示 |
 | MNS 0.5 批量基准（3 任务 × 5 种子） | 30 组评测完成，68.4 秒，零校准/留出重叠 |
-| 结构化思维链消融（2 基准 × 5 种子） | 10 组评测完成，18.4 秒，相对 Direct 改善 +87.5% ~ +94.3% |
+| 结构化思维链消融（Phase 1–3，5 种子） | 多步推理 +87.5%~+94.3%；轨迹蒸馏 +74.6%（相对深度伪标签再降 51.6%）；EMA 剪枝后稳态回溯 0.0% |
 
 Python 测试在 NumPy 不可用时会自动缩小样本规模并走纯 Python 路径，耗时较长；安装 `requirements.txt` 中的 NumPy 后使用向量化路径。测试汇总和实验指标见 [MNS 0.5 阶段总结与实验结果](MNS_0.5_实验结果与阶段总结.md) 与 [MNS 0.4 阶段总结与实验结果](MNS_0.4_实验结果与阶段总结.md)。
 
