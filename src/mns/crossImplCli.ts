@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { AddressCotExecutor } from './addressCot';
 import {
   AddressCalibrationState,
   AddressInferenceStrategy,
@@ -52,12 +53,23 @@ interface EnsembleParityInput {
   texts: string[];
 }
 
+interface CotParityInput {
+  experts: Array<{
+    expertId: string;
+    scriptSpecialty: ScriptLabel;
+    snapshot: ModelSnapshot;
+  }>;
+  calibration: AddressCalibrationState;
+  texts: string[];
+}
+
 interface CrossImplPayload {
   packetCases?: PacketCaseInput[];
   snapshotParity?: SnapshotParityInput;
   addressParity?: AddressParityInput;
   gazetteerParity?: GazetteerParityInput;
   ensembleParity?: EnsembleParityInput;
+  cotParity?: CotParityInput;
 }
 
 function main(): void {
@@ -258,6 +270,59 @@ function main(): void {
     }
   }
 
+  let cotResult: Array<{
+    rawText: string;
+    normalizedText: string;
+    tags: string[];
+    spans: Array<{ slot: string; start: number; end: number; text: string }>;
+    standardizedFields: Record<string, string>;
+    inferredFields: Record<string, string>;
+    bilingualRoadAlt: string | null;
+    hierarchyValid: boolean;
+    stepIds: string[];
+    backtrackCount: number;
+  }> | null = null;
+
+  if (payload.cotParity) {
+    const taggers = payload.cotParity.experts.map((e) => {
+      const hiddenDim = e.snapshot.weights[0].length;
+      const t = new AddressSequenceTagger({
+        expertId: e.expertId,
+        scriptSpecialty: e.scriptSpecialty,
+        hiddenDim,
+        seed: 1,
+      });
+      t.restoreSnapshot(e.snapshot);
+      return t;
+    });
+    const engine = new AddressMultiExpertEngine({
+      experts: taggers,
+      sparseTop1Threshold: payload.cotParity.calibration.sparseTop1Threshold,
+    });
+    engine.loadCalibration(payload.cotParity.calibration);
+    const cot = new AddressCotExecutor({ engine });
+    cotResult = payload.cotParity.texts.map((text) => {
+      const res = cot.parse(text);
+      return {
+        rawText: res.rawText,
+        normalizedText: res.normalizedText,
+        tags: res.tags,
+        spans: res.spans.map((sp) => ({
+          slot: sp.slot,
+          start: sp.start,
+          end: sp.end,
+          text: sp.text,
+        })),
+        standardizedFields: res.standardizedFields,
+        inferredFields: res.inferredFields,
+        bilingualRoadAlt: res.bilingualRoadAlt,
+        hierarchyValid: res.hierarchyVerification.valid,
+        stepIds: res.trace.steps.map((s) => s.stepId),
+        backtrackCount: res.trace.backtrackCount,
+      };
+    });
+  }
+
   process.stdout.write(
     JSON.stringify({
       packetResults,
@@ -265,6 +330,7 @@ function main(): void {
       addressResult,
       gazetteerResult,
       ensembleResult,
+      cotResult,
     })
   );
 }

@@ -1,0 +1,782 @@
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+from .address_ensemble import AddressInferenceStrategy, AddressMultiExpertEngine
+from .address_gazetteer import (
+    AddressGazetteer,
+    HierarchyVerificationResult,
+    load_address_gazetteer,
+)
+from .address_schema import (
+    ADDRESS_SLOTS,
+    AddressSlot,
+    AddressSpan,
+    AddressToken,
+    ScriptProfile,
+    bioes_to_spans,
+    detect_script_profile,
+    spans_to_bioes,
+    tokenize_address,
+)
+from .address_tagger import AddressSequenceTagger
+
+# Trailing / bracketed noise patterns (100% general contact/remark rules)
+# Ordered from most-specific to general; excludes address unit terminators from recipient names.
+_TRAILING_NOISE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:（[^）]{2,40}）|\([^)]{2,40}\)|【[^】]{2,40}】|\[[^\]]{2,40}\])$"),
+    re.compile(r"(?:(?<=[室楼樓座栋棟幢房户戶舖号號\s])[\u4e00-\u9fff]{1,2}(?:先生|女士|小姐|生)(?:收|轉交|转交).*)$"),
+    re.compile(r"(?:(?<=[室楼樓座栋棟幢房户戶舖号號\s])[^\s室楼樓座栋棟幢房户戶舖号號0-9A-Za-z]{2,3}\s+Tel\s*[:：]?.*)$", re.IGNORECASE),
+    re.compile(r"(?:\s*(?:Attn|Tel|Phone|c/o)\s*[:：]?.*)$", re.IGNORECASE),
+    re.compile(r"(?:\s*(?:备注|備註)\s*[:：].*)$"),
+)
+
+_EN_UNIT_WORDS = frozenset({"apt", "apt.", "suite", "ste", "ste.", "unit", "flat", "fl", "fl.", "rm", "bldg", "block", "tower"})
+_EN_ROAD_SUFFIXES = frozenset({"st", "st.", "street", "ave", "ave.", "avenue", "rd", "rd.", "road", "blvd", "blvd.", "boulevard", "dr", "dr.", "drive", "ln", "ln.", "lane", "pkwy", "parkway", "pl", "way"})
+_EN_UPPER_KEEP = frozenset({
+    "ny", "ca", "wa", "tx", "ma", "il", "fl", "co", "on", "bc", "qc", "nsw", "vic", "qld",
+    "usa", "us", "uk", "au", "hk", "tw", "cn",
+})
+
+
+@dataclass(frozen=True)
+class AddressReasoningStep:
+    step_id: str
+    step_name: str
+    executor_id: str
+    passed: bool
+    confidence: float
+    backtracked: bool
+    duration_ms: float
+    summary: str
+    warnings: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AddressReasoningTrace:
+    steps: Tuple[AddressReasoningStep, ...]
+    backtrack_count: int
+    failed_experts: Tuple[str, ...]
+    total_expert_calls: int
+    total_latency_ms: float
+
+
+@dataclass
+class AddressCotResult:
+    raw_text: str
+    normalized_text: str
+    core_text: str
+    script_profile: ScriptProfile
+    tokens: List[AddressToken]
+    tags: List[str]
+    spans: List[AddressSpan]
+    fields: Dict[str, List[str]]
+    standardized_fields: Dict[str, str]
+    inferred_fields: Dict[str, str]
+    bilingual_road_alt: Optional[str]
+    hierarchy_verification: HierarchyVerificationResult
+    trace: AddressReasoningTrace
+
+
+def _to_halfwidth_1to1(text: str) -> str:
+    """Length-preserving full-width ASCII -> half-width normalization."""
+    out: List[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code == 0x3000:
+            out.append(" ")
+        elif 0xFF01 <= code <= 0xFF5E:
+            # Preserve Chinese full-width brackets （） used for noise detection
+            if ch in ("（", "）"):
+                out.append(ch)
+            else:
+                out.append(chr(code - 0xFEE0))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _repair_typos_1to1(text: str) -> Tuple[str, List[str]]:
+    """Length-preserving morphological typo canonicalization for Chinese address suffixes."""
+    repaired = text
+    fixes: List[str] = []
+    for wrong, right in (("街到", "街道"), ("大到", "大道")):
+        if wrong in repaired:
+            repaired = repaired.replace(wrong, right)
+            fixes.append(f"{wrong}->{right}")
+    # Context-safe single-char suffix typos (after digit: 3冻 -> 3栋, 18豪 -> 18号; CJK+录+digit -> 路)
+    new_repaired, n1 = re.subn(r"([0-9A-Za-z])冻", r"\1栋", repaired)
+    if n1:
+        fixes.append("冻->栋")
+        repaired = new_repaired
+    new_repaired, n2 = re.subn(r"([0-9])豪", r"\1号", repaired)
+    if n2:
+        fixes.append("豪->号")
+        repaired = new_repaired
+    new_repaired, n3 = re.subn(r"([\u4e00-\u9fff])录([0-9])", r"\1路\2", repaired)
+    if n3:
+        fixes.append("录->路")
+        repaired = new_repaired
+    return repaired, fixes
+
+
+def _normalize_en_case_1to1(text: str) -> Tuple[str, bool]:
+    """
+    If an English-only segment is ALL-UPPER or all-lower, restores length-preserving
+    canonical casing (keeping 2-3 letter state/country codes & postcode tokens uppercase,
+    Title-casing other alpha words) so case-sensitive neural features stay aligned.
+    """
+    letters = [c for c in text if ("A" <= c <= "Z") or ("a" <= c <= "z")]
+    if len(letters) < 6:
+        return text, False
+    all_upper = all("A" <= c <= "Z" for c in letters)
+    all_lower = all("a" <= c <= "z" for c in letters)
+    if not (all_upper or all_lower):
+        return text, False
+
+    def _repl(match: re.Match[str]) -> str:
+        w = match.group(0)
+        low = w.lower()
+        if low in _EN_UPPER_KEEP:
+            return w.upper()
+        # Keep UK/CA postcode-like alphanumeric chunks uppercase (handled by surrounding digit check)
+        start, end = match.span()
+        prev_d = start > 0 and text[start - 1].isdigit()
+        next_d = end < len(text) and text[end].isdigit()
+        if prev_d or next_d:
+            return w.upper()
+        return w[0].upper() + w[1:].lower()
+
+    fixed = re.sub(r"[A-Za-z]+", _repl, text)
+    return fixed, True
+
+
+def _extract_trailing_noise_span(text: str) -> Tuple[str, Optional[Tuple[int, int]]]:
+    """Detects a trailing contact/phone/bracket remark while preserving exact raw offsets."""
+    cur_end = len(text)
+    found_start: Optional[int] = None
+    # Iteratively peel trailing noise segments (usually 1)
+    for _ in range(2):
+        sub = text[:cur_end].rstrip()
+        matched = False
+        for pat in _TRAILING_NOISE_PATTERNS:
+            m = pat.search(sub)
+            if m and m.start() >= 4:
+                # Trim leading whitespace from the noise span start
+                ns = m.start()
+                while ns < len(sub) and sub[ns].isspace():
+                    ns += 1
+                if ns < len(sub):
+                    found_start = ns
+                    cur_end = ns
+                    matched = True
+                    break
+        if not matched:
+            break
+    if found_start is None:
+        return text, None
+    core_end = found_start
+    while core_end > 0 and text[core_end - 1].isspace():
+        core_end -= 1
+    return text[:core_end], (found_start, len(text.rstrip()))
+
+
+class AddressCotExecutor:
+    """
+    M4 4-Step Structured Chain-of-Thought Executor for Multilingual Address Parsing:
+      - Step 1 (`step_1_normalize_denoise`): Full-width -> half-width, 1-to-1 typo repair,
+        English ALL-CAPS/lower normalization, trailing noise isolation, and clean script profiling.
+      - Step 2 (`step_2_draft_tagging`): Sparse multi-expert neural draft via M3 `AddressMultiExpertEngine`.
+      - Step 3 (`step_3_verify_repair_backtrack`): Administrative hierarchy & postcode verification;
+        automatic step-level backtracking to fallback expert on conflict/low-confidence;
+        gazetteer-guided residual boundary & slot repair + missing parent inference.
+      - Step 4 (`step_4_standardize_output`): Standardized JSON fields, bilingual road lookup,
+        and complete auditable `AddressReasoningTrace`.
+    """
+
+    def __init__(
+        self,
+        engine: AddressMultiExpertEngine,
+        gazetteer: Optional[AddressGazetteer] = None,
+        *,
+        draft_strategy: AddressInferenceStrategy = "top2_gating",
+        confidence_threshold: float = 0.62,
+        enable_step1_denoise: bool = True,
+        enable_step3_repair: bool = True,
+        enable_step3_backtrack: bool = True,
+    ) -> None:
+        self.engine = engine
+        self.gazetteer = gazetteer or load_address_gazetteer()
+        self.draft_strategy = draft_strategy
+        self.confidence_threshold = confidence_threshold
+        self.enable_step1_denoise = enable_step1_denoise
+        self.enable_step3_repair = enable_step3_repair
+        self.enable_step3_backtrack = enable_step3_backtrack
+
+        # Build fast gazetteer token-match tables for Step 3 residual boundary repair
+        self._known_admin1: Set[str] = set()
+        self._known_admin2: Set[str] = set()
+        self._known_admin3: Set[str] = set()
+        self._known_countries: Set[str] = set()
+        self._en_admin1_set: Set[str] = set()
+        self._en_admin2_set: Set[str] = set()
+        self._en_country_set: Set[str] = set()
+        self._build_gazetteer_sets()
+
+    def _build_gazetteer_sets(self) -> None:
+        raw = self.gazetteer.raw
+        for r in raw["zh_hans"]["regions"]:
+            self._known_countries.add(r["country"])
+            self._known_admin1.add(r["admin1"])
+            self._known_admin1.add(r["admin1_short"])
+            self._known_admin2.add(r["admin2"])
+            self._known_admin2.add(r["admin2_short"])
+            for d in r["districts"]:
+                self._known_admin3.add(d["admin3"])
+        for r in raw["zh_hant"]["regions"]:
+            self._known_countries.add(r["country"])
+            self._known_admin1.add(r["admin1"])
+            self._known_admin2.add(r["admin2"])
+            for d in r["districts"]:
+                self._known_admin3.add(d["admin3"])
+        for r in raw["en"]["regions"]:
+            self._en_country_set.add(r["country"].lower())
+            self._en_country_set.add(r["country_alt"].lower())
+            self._en_admin1_set.add(r["admin1"].lower())
+            self._en_admin1_set.add(r["admin1_full"].lower())
+            self._en_admin2_set.add(r["admin2"].lower())
+        for abbr in raw["en"]["state_abbreviations"]:
+            self._en_admin1_set.add(abbr.lower())
+        for full in raw["en"]["state_abbreviations"].values():
+            self._en_admin1_set.add(full.lower())
+
+    def _run_draft_on_core(
+        self,
+        raw_text: str,
+        norm_text: str,
+        core_text: str,
+        noise_span: Optional[Tuple[int, int]],
+        strategy: AddressInferenceStrategy,
+        forced_expert_id: Optional[str] = None,
+    ) -> Tuple[List[AddressToken], List[str], List[AddressSpan], float, List[str], int]:
+        all_tokens = tokenize_address(raw_text)
+        if forced_expert_id is not None:
+            exp = self.engine.experts[forced_expert_id]
+            core_res = exp.parse(core_text, use_viterbi=True)
+            core_tags = core_res.tags
+            core_conf = core_res.avg_confidence
+            sel_experts = [forced_expert_id]
+            calls = 1
+        else:
+            core_res = self.engine.predict(core_text, strategy=strategy, use_viterbi=True)
+            core_tags = core_res.tags
+            core_conf = core_res.avg_confidence
+            sel_experts = core_res.selected_experts
+            calls = core_res.expert_calls
+
+        # Merge core tags + Step 1 noise tags aligned 1:1 with raw_text tokens
+        core_tok_count = len(tokenize_address(core_text))
+        if noise_span is not None and core_tok_count <= len(all_tokens):
+            merged_tags = list(core_tags)
+            rem = len(all_tokens) - core_tok_count
+            if rem == 1:
+                merged_tags.append("S-POI_NOISE")
+            elif rem >= 2:
+                merged_tags.append("B-POI_NOISE")
+                for _ in range(rem - 2):
+                    merged_tags.append("I-POI_NOISE")
+                merged_tags.append("E-POI_NOISE")
+        elif len(core_tags) == len(all_tokens):
+            merged_tags = list(core_tags)
+        else:
+            # Fallback if lengths ever differ
+            full_res = self.engine.predict(norm_text, strategy=strategy, use_viterbi=True)
+            merged_tags = list(full_res.tags)
+            core_conf = full_res.avg_confidence
+            sel_experts = full_res.selected_experts
+            calls = full_res.expert_calls
+
+        spans = bioes_to_spans(raw_text, all_tokens, merged_tags)
+        return all_tokens, merged_tags, spans, core_conf, sel_experts, calls
+
+    def _repair_spans_with_gazetteer(
+        self,
+        raw_text: str,
+        tokens: Sequence[AddressToken],
+        spans: Sequence[AddressSpan],
+        profile: ScriptProfile,
+    ) -> Tuple[List[AddressSpan], List[str]]:
+        """
+        Gazetteer-guided residual boundary & slot repair (Step 3):
+          1. Splits merged CJK `ADMIN2+ADMIN3` spans (e.g. `新界荃灣區` -> `ADMIN2: 新界` + `ADMIN3: 荃灣區`)
+             and fixes mislabeled `ADMIN2` + `ADMIN3` boundaries (e.g. Macau `氹仔` + `嘉模堂區`).
+          2. For `en` / `mixed` addresses, aligns misclassified known gazetteer `ADMIN2`, `ADMIN1`,
+             `COUNTRY`, and valid multi-country `POSTCODE` spans (UK/CA/US/AU) without altering offsets.
+        """
+        repaired: List[AddressSpan] = []
+        notes: List[str] = []
+
+        # Pass 1: CJK merged/shifted ADMIN2 + ADMIN3 boundary repair
+        if profile.dominant in ("zh_hans", "zh_hant", "mixed"):
+            idx = 0
+            spans_list = list(spans)
+            while idx < len(spans_list):
+                sp = spans_list[idx]
+                # Case 1a: Merged ADMIN2+ADMIN3 inside a single ADMIN3 span (e.g. 新界荃灣區)
+                if sp.slot == "ADMIN3" and sp.text not in self._known_admin3:
+                    split_done = False
+                    for cut in range(2, len(sp.text) - 1):
+                        left = sp.text[:cut]
+                        right = sp.text[cut:]
+                        if left in self._known_admin2 and right in self._known_admin3:
+                            repaired.append(AddressSpan("ADMIN2", sp.start, sp.start + cut, left))
+                            repaired.append(AddressSpan("ADMIN3", sp.start + cut, sp.end, right))
+                            notes.append(f"拆分合并区划: {sp.text}->{left}/{right}")
+                            split_done = True
+                            break
+                    if split_done:
+                        idx += 1
+                        continue
+
+                # Case 1b: Two adjacent spans whose raw slice is ADMIN2 + ADMIN3 (with optional space, e.g. '新界 荃'+'灣區' or '氹仔嘉'+'模堂區')
+                if idx + 1 < len(spans_list):
+                    sp_next = spans_list[idx + 1]
+                    gap = raw_text[sp.end : sp_next.start]
+                    if (sp.end == sp_next.start or gap.isspace()) and sp.slot != "COUNTRY":
+                        combined = raw_text[sp.start : sp_next.end]
+                        pair_done = False
+                        for cut in range(2, len(combined) - 1):
+                            left_raw = combined[:cut]
+                            right_raw = combined[cut:]
+                            left = left_raw.strip()
+                            right = right_raw.strip()
+                            if left in self._known_admin2 and right in self._known_admin3:
+                                l_start = sp.start + (len(left_raw) - len(left_raw.lstrip()))
+                                l_end = l_start + len(left)
+                                r_start = sp.start + cut + (len(right_raw) - len(right_raw.lstrip()))
+                                r_end = r_start + len(right)
+                                if not (sp.slot == "ADMIN2" and sp_next.slot == "ADMIN3" and sp.text == left):
+                                    repaired.append(AddressSpan("ADMIN2", l_start, l_end, raw_text[l_start:l_end]))
+                                    repaired.append(AddressSpan("ADMIN3", r_start, r_end, raw_text[r_start:r_end]))
+                                    notes.append(f"校正区划边界: {sp.text}+{sp_next.text}->{left}/{right}")
+                                    pair_done = True
+                                    break
+                        if pair_done:
+                            idx += 2
+                            continue
+
+                # Case 1c: Known ADMIN2 mistakenly tagged as something else (e.g. UNIT/ADMIN3/ADMIN1)
+                if sp.slot not in ("ADMIN2", "COUNTRY", "POI_NOISE") and sp.text in self._known_admin2:
+                    repaired.append(AddressSpan("ADMIN2", sp.start, sp.end, sp.text))
+                    notes.append(f"槽位修正: {sp.slot}->{ 'ADMIN2' }({sp.text})")
+                    idx += 1
+                    continue
+
+                repaired.append(sp)
+                idx += 1
+        else:
+            repaired = list(spans)
+
+        # Pass 2: Reverse-order English gazetteer slot & postcode alignment on core spans
+        if profile.dominant == "en":
+            core_spans = [s for s in repaired if s.slot != "POI_NOISE"]
+            noise_spans = [s for s in repaired if s.slot == "POI_NOISE"]
+            noise_start = min((s.start for s in noise_spans), default=len(raw_text))
+            core_toks = [t for t in tokens if t.end <= noise_start]
+
+            # Start from current token->slot assignment on core tokens
+            tok_tags = spans_to_bioes(core_toks, core_spans)
+            tok_slots: List[Optional[AddressSlot]] = [
+                None if t == "O" else t.split("-", 1)[1]  # type: ignore[misc]
+                for t in tok_tags
+            ]
+
+            # Detect country hint from tail token(s)
+            country_hint: Optional[str] = None
+            n_ct = len(core_toks)
+            if n_ct >= 2:
+                tail2 = f"{core_toks[-2].text} {core_toks[-1].text}".lower()
+                if tail2 in self._en_country_set:
+                    country_hint = tail2
+                    tok_slots[-2] = "COUNTRY"
+                    tok_slots[-1] = "COUNTRY"
+            if country_hint is None and n_ct >= 1 and core_toks[-1].text.lower() in self._en_country_set:
+                country_hint = core_toks[-1].text.lower()
+                if tok_slots[-1] != "COUNTRY":
+                    notes.append(f"修正国家槽位: {core_toks[-1].text}")
+                tok_slots[-1] = "COUNTRY"
+
+            # Find where ROAD ends (last road suffix token) so we only repair post-road geo slots
+            road_end_idx = -1
+            for i, tk in enumerate(core_toks):
+                if tk.text.lower() in _EN_ROAD_SUFFIXES:
+                    road_end_idx = i
+                    if i + 1 < n_ct and core_toks[i + 1].text == ".":
+                        road_end_idx = i + 1
+
+            geo_start = road_end_idx + 1 if road_end_idx >= 0 else 0
+            # Re-verify multi-token or single-token POSTCODE, ADMIN1, ADMIN2 after ROAD
+            i = geo_start
+            while i < n_ct:
+                if core_toks[i].kind == "punct":
+                    tok_slots[i] = None
+                    i += 1
+                    continue
+                if tok_slots[i] == "COUNTRY":
+                    i += 1
+                    continue
+
+                # Check 3-token US ZIP+4 (e.g., 60611 - 3102)
+                if (
+                    i + 2 < n_ct
+                    and core_toks[i].kind == "digit"
+                    and core_toks[i + 1].text == "-"
+                    and core_toks[i + 2].kind == "digit"
+                ):
+                    cand_zip4 = f"{core_toks[i].text}-{core_toks[i+2].text}"
+                    if self.gazetteer.validate_postcode(cand_zip4, country_hint or "USA"):
+                        if any(tok_slots[k] != "POSTCODE" for k in (i, i + 1, i + 2)):
+                            notes.append(f"修正ZIP+4邮编: {cand_zip4}")
+                        tok_slots[i] = tok_slots[i + 1] = tok_slots[i + 2] = "POSTCODE"
+                        i += 3
+                        continue
+
+                # Check UK/CA alphanumeric postcode spanning 2..6 tokens (e.g. SW1A 1AA -> SW+1+A 1+AA, H3B 2Y5 -> H+3+B 2+Y+5)
+                matched_pc_end = -1
+                for span_len in (6, 5, 4, 3, 2):
+                    if i + span_len <= n_ct:
+                        raw_sub = raw_text[core_toks[i].start : core_toks[i + span_len - 1].end]
+                        if len(raw_sub) <= 10 and " " in raw_sub and self.gazetteer.validate_postcode(raw_sub, country_hint):
+                            matched_pc_end = i + span_len
+                            break
+                if matched_pc_end > 0:
+                    raw_sub = raw_text[core_toks[i].start : core_toks[matched_pc_end - 1].end]
+                    if any(tok_slots[k] != "POSTCODE" for k in range(i, matched_pc_end)):
+                        notes.append(f"修正字母数字邮编: {raw_sub}")
+                    for k in range(i, matched_pc_end):
+                        tok_slots[k] = "POSTCODE"
+                    i = matched_pc_end
+                    continue
+
+                # Single-token numeric postcode (4-digit AU, 5-digit US, 6-digit CN)
+                if core_toks[i].kind == "digit" and self.gazetteer.validate_postcode(core_toks[i].text, country_hint):
+                    if tok_slots[i] != "POSTCODE":
+                        notes.append(f"修正数字邮编: {core_toks[i].text}")
+                    tok_slots[i] = "POSTCODE"
+                    i += 1
+                    continue
+
+                # 2-token known city / state (e.g. San Francisco, New York, New South Wales)
+                if i + 1 < n_ct:
+                    bi = f"{core_toks[i].text} {core_toks[i+1].text}".lower()
+                    if bi in self._en_admin2_set:
+                        if tok_slots[i] != "ADMIN2" or tok_slots[i + 1] != "ADMIN2":
+                            notes.append(f"修正英文城市: {bi}")
+                        tok_slots[i] = tok_slots[i + 1] = "ADMIN2"
+                        i += 2
+                        continue
+                    if bi in self._en_admin1_set:
+                        if tok_slots[i] != "ADMIN1" or tok_slots[i + 1] != "ADMIN1":
+                            notes.append(f"修正英文州/省: {bi}")
+                        tok_slots[i] = tok_slots[i + 1] = "ADMIN1"
+                        i += 2
+                        continue
+
+                # Single-token known city / state
+                low_w = core_toks[i].text.lower()
+                if low_w in self._en_admin2_set and low_w not in _EN_UNIT_WORDS:
+                    if tok_slots[i] != "ADMIN2":
+                        notes.append(f"修正英文城市: {core_toks[i].text}")
+                    tok_slots[i] = "ADMIN2"
+                    i += 1
+                    continue
+                if low_w in self._en_admin1_set and low_w not in _EN_UNIT_WORDS:
+                    if tok_slots[i] != "ADMIN1":
+                        notes.append(f"修正英文州/省: {core_toks[i].text}")
+                    tok_slots[i] = "ADMIN1"
+                    i += 1
+                    continue
+
+                i += 1
+
+            # Rebuild clean non-overlapping spans from repaired core token slots + noise spans
+            rebuilt_core: List[AddressSpan] = []
+            cur_slot: Optional[AddressSlot] = None
+            cur_start = -1
+            cur_end = -1
+            for tk, sl in zip(core_toks, tok_slots):
+                if sl != cur_slot:
+                    if cur_slot is not None:
+                        rebuilt_core.append(AddressSpan(cur_slot, cur_start, cur_end, raw_text[cur_start:cur_end]))
+                    if sl is not None:
+                        cur_slot = sl
+                        cur_start = tk.start
+                        cur_end = tk.end
+                    else:
+                        cur_slot = None
+                elif sl is not None:
+                    cur_end = tk.end
+            if cur_slot is not None:
+                rebuilt_core.append(AddressSpan(cur_slot, cur_start, cur_end, raw_text[cur_start:cur_end]))
+
+            repaired = rebuilt_core + noise_spans
+
+        return repaired, notes
+
+    def parse(
+        self,
+        raw_text: str,
+        *,
+        strategy: Optional[AddressInferenceStrategy] = None,
+    ) -> AddressCotResult:
+        t_all = time.perf_counter()
+        use_strategy = strategy or self.draft_strategy
+        steps: List[AddressReasoningStep] = []
+        failed_experts: List[str] = []
+        total_calls = 0
+        backtrack_count = 0
+
+        # =====================================================================
+        # Step 1: Normalize & Denoise (length-preserving 1-to-1 offset mapping)
+        # =====================================================================
+        t1 = time.perf_counter()
+        step1_warnings: List[str] = []
+        if self.enable_step1_denoise:
+            norm_text = _to_halfwidth_1to1(raw_text)
+            norm_text, typo_fixes = _repair_typos_1to1(norm_text)
+            core_text, noise_span = _extract_trailing_noise_span(norm_text)
+            core_profile = detect_script_profile(core_text)
+            case_fixed = False
+            if core_profile.dominant == "en":
+                core_text, case_fixed = _normalize_en_case_1to1(core_text)
+            summary1 = (
+                f"script={core_profile.dominant}, noise={'yes' if noise_span else 'no'}, "
+                f"typos={len(typo_fixes)}, case_norm={case_fixed}"
+            )
+            if typo_fixes:
+                step1_warnings.append("错别字规范化: " + ", ".join(typo_fixes))
+            if noise_span is not None:
+                step1_warnings.append(f"剥离尾部噪声[{noise_span[0]}:{noise_span[1]}]")
+        else:
+            norm_text = raw_text
+            core_text = raw_text
+            noise_span = None
+            core_profile = detect_script_profile(raw_text)
+            summary1 = f"passthrough script={core_profile.dominant}"
+
+        steps.append(
+            AddressReasoningStep(
+                step_id="step_1_normalize_denoise",
+                step_name="规范化与去噪",
+                executor_id="normalizer_v1",
+                passed=True,
+                confidence=1.0,
+                backtracked=False,
+                duration_ms=(time.perf_counter() - t1) * 1000.0,
+                summary=summary1,
+                warnings=tuple(step1_warnings),
+            )
+        )
+
+        # =====================================================================
+        # Step 2: Multi-Expert Sparse Neural Draft
+        # =====================================================================
+        t2 = time.perf_counter()
+        tokens, draft_tags, draft_spans, draft_conf, sel_experts, draft_calls = self._run_draft_on_core(
+            raw_text, norm_text, core_text, noise_span, use_strategy
+        )
+        total_calls += draft_calls
+        draft_hver = self.gazetteer.verify_admin_hierarchy(draft_spans)
+        draft_slots = {s.slot for s in draft_spans}
+        has_core_slot = bool(draft_slots & {"ROAD", "ADMIN2", "ADMIN3", "HOUSE_NO"})
+        step2_passed = draft_hver.valid and draft_conf >= self.confidence_threshold and has_core_slot
+        step2_warnings: List[str] = list(draft_hver.conflicts)
+        if draft_conf < self.confidence_threshold:
+            step2_warnings.append(f"初稿置信度偏低: {draft_conf:.3f} < {self.confidence_threshold:.2f}")
+        if not has_core_slot:
+            step2_warnings.append("初稿缺失核心地址槽位(ROAD/ADMIN2/ADMIN3/HOUSE_NO)")
+
+        steps.append(
+            AddressReasoningStep(
+                step_id="step_2_draft_tagging",
+                step_name="多专家序列标注初稿",
+                executor_id="+".join(sel_experts),
+                passed=step2_passed,
+                confidence=draft_conf,
+                backtracked=False,
+                duration_ms=(time.perf_counter() - t2) * 1000.0,
+                summary=f"strategy={use_strategy}, experts={sel_experts}, spans={len(draft_spans)}, conf={draft_conf:.3f}",
+                warnings=tuple(step2_warnings),
+            )
+        )
+
+        # =====================================================================
+        # Step 3: Residual Gazetteer Repair + Hierarchy Verification + Backtracking
+        # =====================================================================
+        t3 = time.perf_counter()
+        cur_spans = draft_spans
+        cur_tags = draft_tags
+        cur_conf = draft_conf
+        cur_hver = draft_hver
+        step3_warnings: List[str] = []
+        step3_backtracked = False
+        step3_executor = "gazetteer_verifier"
+
+        # 3a. Step-level backtracking ONLY when primary expert is genuinely failing
+        #     (low confidence or missing core slots), OR when hierarchy conflict persists after repair.
+        def _try_backtrack(base_spans: Sequence[AddressSpan], base_conf: float, base_hver: HierarchyVerificationResult) -> Optional[Tuple[str, List[str], List[AddressSpan], float, HierarchyVerificationResult]]:
+            # Prioritize same-script or compatible specialists; avoid foreign-script experts with low confidence
+            alt_candidates: List[Tuple[str, Optional[str], AddressInferenceStrategy]] = []
+            for eid, exp in self.engine.experts.items():
+                if eid in sel_experts:
+                    continue
+                # On pure English, don't fall back to pure CJK experts; on pure CJK, don't fall back to pure EN
+                if core_profile.dominant == "en" and exp.script_specialty in ("zh_hans", "zh_hant"):
+                    continue
+                if core_profile.dominant in ("zh_hans", "zh_hant") and exp.script_specialty == "en":
+                    continue
+                alt_candidates.append((eid, eid, use_strategy))
+            if use_strategy != "soft_gating":
+                alt_candidates.append(("soft_gating", None, "soft_gating"))
+
+            base_core = bool({s.slot for s in base_spans} & {"ROAD", "ADMIN2", "ADMIN3", "HOUSE_NO"})
+            best_score = (len(base_hver.conflicts), 0 if base_core else 1, -base_conf)
+            best_found = None
+            nonlocal total_calls
+            for label, forced_id, alt_strat in alt_candidates:
+                _, c_tags, c_spans, c_conf, _c_sel, c_calls = self._run_draft_on_core(
+                    raw_text, norm_text, core_text, noise_span, alt_strat, forced_expert_id=forced_id
+                )
+                total_calls += c_calls
+                c_hver = self.gazetteer.verify_admin_hierarchy(c_spans)
+                c_non_noise = [s for s in c_spans if s.slot != "POI_NOISE"]
+                c_has_core = bool({s.slot for s in c_non_noise} & {"ROAD", "ADMIN2", "ADMIN3", "HOUSE_NO"})
+                # Guard: reject fallback that collapses address into POI_NOISE or has lower confidence than threshold
+                if not c_has_core or len(c_non_noise) < 2 or c_conf < max(base_conf + 0.05, self.confidence_threshold):
+                    continue
+                score = (len(c_hver.conflicts), 0, -c_conf)
+                if score < best_score:
+                    best_score = score
+                    best_found = (label, c_tags, c_spans, c_conf, c_hver)
+            return best_found
+
+        if self.enable_step3_backtrack and (draft_conf < self.confidence_threshold or not has_core_slot):
+            bt = _try_backtrack(cur_spans, cur_conf, cur_hver)
+            if bt is not None:
+                win_label, cur_tags, cur_spans, cur_conf, cur_hver = bt
+                step3_backtracked = True
+                backtrack_count += 1
+                failed_experts.extend(sel_experts)
+                step3_executor = f"backtrack->{win_label}"
+                step3_warnings.append(f"触发步级回溯: {'+'.join(sel_experts)} -> {win_label} (conf={cur_conf:.3f})")
+
+        # 3b. Gazetteer-guided residual boundary & slot repair
+        repair_notes: List[str] = []
+        if self.enable_step3_repair:
+            cur_spans, repair_notes = self._repair_spans_with_gazetteer(
+                raw_text, tokens, cur_spans, core_profile
+            )
+            if repair_notes:
+                cur_tags = spans_to_bioes(tokens, cur_spans)
+                cur_spans = bioes_to_spans(raw_text, tokens, cur_tags)
+                cur_hver = self.gazetteer.verify_admin_hierarchy(cur_spans)
+                step3_warnings.extend(repair_notes)
+
+        # 3c. If hierarchy conflicts STILL persist after repair, attempt guarded backtracking
+        if self.enable_step3_backtrack and not step3_backtracked and not cur_hver.valid:
+            bt = _try_backtrack(cur_spans, cur_conf, cur_hver)
+            if bt is not None:
+                win_label, cur_tags, cur_spans, cur_conf, cur_hver = bt
+                step3_backtracked = True
+                backtrack_count += 1
+                failed_experts.extend(sel_experts)
+                step3_executor = f"backtrack->{win_label}"
+                step3_warnings.append(f"冲突触发步级回溯: {'+'.join(sel_experts)} -> {win_label} (conf={cur_conf:.3f})")
+
+        steps.append(
+            AddressReasoningStep(
+                step_id="step_3_verify_repair_backtrack",
+                step_name="层级校验与残差纠错",
+                executor_id=step3_executor,
+                passed=cur_hver.valid,
+                confidence=cur_conf,
+                backtracked=step3_backtracked,
+                duration_ms=(time.perf_counter() - t3) * 1000.0,
+                summary=(
+                    f"valid={cur_hver.valid}, conflicts={len(cur_hver.conflicts)}, "
+                    f"repairs={len(repair_notes)}, inferred={len(cur_hver.inferred_missing)}"
+                ),
+                warnings=tuple(step3_warnings),
+            )
+        )
+
+        # =====================================================================
+        # Step 4: Standardized JSON Output & Bilingual Normalization
+        # =====================================================================
+        t4 = time.perf_counter()
+        fields: Dict[str, List[str]] = {}
+        for sp in cur_spans:
+            fields.setdefault(sp.slot, []).append(sp.text)
+
+        standardized: Dict[str, str] = {}
+        for slot in ADDRESS_SLOTS:
+            if slot in fields:
+                raw_val = fields[slot][0]
+                # For typo-repaired Chinese spans, normalize from repaired norm_text slice when same length
+                sp0 = next(s for s in cur_spans if s.slot == slot)
+                val_for_norm = norm_text[sp0.start : sp0.end] if len(norm_text) == len(raw_text) else raw_val
+                standardized[slot] = self.gazetteer.normalize_slot_value(slot, val_for_norm)
+
+        # Fill missing parent administrative levels inferred by Step 3 hierarchy graph
+        for k, v in cur_hver.inferred_missing.items():
+            standardized.setdefault(k, v)
+
+        bilingual_alt: Optional[str] = None
+        if "ROAD" in standardized:
+            bilingual_alt = self.gazetteer.lookup_bilingual_road(standardized["ROAD"])
+            if bilingual_alt is None and "ROAD" in fields:
+                bilingual_alt = self.gazetteer.lookup_bilingual_road(fields["ROAD"][0])
+
+        steps.append(
+            AddressReasoningStep(
+                step_id="step_4_standardize_output",
+                step_name="跨语种标准化输出",
+                executor_id="standardizer_v1",
+                passed=True,
+                confidence=cur_conf,
+                backtracked=False,
+                duration_ms=(time.perf_counter() - t4) * 1000.0,
+                summary=(
+                    f"slots={len(fields)}, standardized={len(standardized)}, "
+                    f"bilingual_alt={bilingual_alt or 'none'}"
+                ),
+                warnings=(),
+            )
+        )
+
+        total_ms = (time.perf_counter() - t_all) * 1000.0
+        trace = AddressReasoningTrace(
+            steps=tuple(steps),
+            backtrack_count=backtrack_count,
+            failed_experts=tuple(failed_experts),
+            total_expert_calls=total_calls,
+            total_latency_ms=total_ms,
+        )
+        return AddressCotResult(
+            raw_text=raw_text,
+            normalized_text=norm_text,
+            core_text=core_text,
+            script_profile=core_profile,
+            tokens=tokens,
+            tags=cur_tags,
+            spans=cur_spans,
+            fields=fields,
+            standardized_fields=standardized,
+            inferred_fields=dict(cur_hver.inferred_missing),
+            bilingual_road_alt=bilingual_alt,
+            hierarchy_verification=cur_hver,
+            trace=trace,
+        )

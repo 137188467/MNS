@@ -1,3 +1,4 @@
+import { AddressCotExecutor } from './addressCot';
 import {
   buildM2AddressDataset,
   evaluateM2ByGroup,
@@ -5,6 +6,12 @@ import {
 } from './addressDataset';
 import { AddressMultiExpertEngine } from './addressEnsemble';
 import { loadAddressGazetteer } from './addressGazetteer';
+import {
+  AddressCotEmaOrchestrator,
+  AddressTransferGuard,
+  buildPoisonedSequencePacket,
+  emitCotSequenceKnowledgePacket,
+} from './addressLifecycle';
 import {
   bioesToSpans,
   detectScriptProfile,
@@ -1427,6 +1434,335 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
               expected: '稀疏 Top-1/Top-2 调用数 < 1.5，Macro-F1 与 Full-EM 显著优于单一混合基线，延迟 < 5ms',
               actual: `single=${(singleEval.macroF1 * 100).toFixed(2)}%/${(singleEval.fullAddressEm * 100).toFixed(2)}% -> M3 top2=${(top2.overall.macroF1 * 100).toFixed(2)}%/${(top2.overall.fullAddressEm * 100).toFixed(2)}% (calls=${top2.avgExpertCalls.toFixed(2)}, lat=${top2.avgLatencyMs.toFixed(2)}ms)`,
               detail: `bestSingleSpec=${report.bestSingleExpertId}(${(report.bestSingleMacroF1 * 100).toFixed(1)}%), 协作净增益=+${(top2.collaborationGainMacroF1 * 100).toFixed(1)}pp, T=${cal.gatingTemperature}`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_address_m4_four_step_cot_and_backtracking',
+      name: '地址识别 M4：4 步结构化思维链（去噪/初稿/层级纠错回溯/标准化）与 EM 增益',
+      run: () =>
+        measureTest(
+          'test_address_m4_four_step_cot_and_backtracking',
+          '地址识别 M4：4 步结构化思维链（去噪/初稿/层级纠错回溯/标准化）与 EM 增益',
+          '地址识别 M4',
+          () => {
+            const ds = buildM2AddressDataset({
+              seed: 202604,
+              trainPerScript: 56,
+              calPerScript: 18,
+              holdoutPerScript: 28,
+            });
+            const scripts = ['zh_hans', 'zh_hant', 'en', 'mixed'] as const;
+            const experts = scripts.map((sc, idx) => {
+              const t = new AddressSequenceTagger({
+                expertId: `expert_${sc}_m4`,
+                scriptSpecialty: sc,
+                hiddenDim: 48,
+                seed: 202604 + idx * 17,
+              });
+              t.train(
+                ds.train.filter((r) => r.example.script === sc).map((r) => r.example),
+                { epochs: 22, batchSize: 32, learningRate: 0.015, seed: 202604 + idx * 17 }
+              );
+              return t;
+            });
+
+            const engine = new AddressMultiExpertEngine({ experts });
+            engine.calibrate(ds.calibration);
+            const m3Direct = engine.evaluateStrategy(ds.independentHoldout, 'top2_gating', 0, true);
+
+            const cot = new AddressCotExecutor({ engine });
+            const t0 = performance.now();
+            const cotResults = ds.independentHoldout.map((r) => cot.parse(r.example.text));
+            const elapsedMs = performance.now() - t0;
+            const cotGrouped = evaluateM2ByGroup(
+              ds.independentHoldout,
+              cotResults.map((x) => x.tags),
+              elapsedMs
+            );
+
+            // Check 4-step trace structure + missing-parent inference + typo normalization
+            const missingSample = cot.parse('南山区粤海街道高新南一道9号3冻502室518057');
+            const inferOk =
+              missingSample.trace.steps.length === 4 &&
+              missingSample.standardizedFields.ADMIN1 === '广东省' &&
+              missingSample.standardizedFields.ADMIN2 === '深圳市' &&
+              missingSample.normalizedText.includes('3栋');
+
+            // Check faulty-primary backtracking
+            const faultyHans = new AddressSequenceTagger({
+              expertId: 'faulty_zh_hans',
+              scriptSpecialty: 'zh_hans',
+              hiddenDim: 48,
+              seed: 99999,
+            });
+            const btEngine = new AddressMultiExpertEngine({
+              experts: [faultyHans, experts[0], experts[1], experts[2]],
+            });
+            btEngine.loadCalibration({
+              contractId: engine.contract.contractId,
+              expertIds: ['faulty_zh_hans', 'expert_zh_hans_m4', 'expert_zh_hant_m4', 'expert_en_m4'],
+              expertSpecialties: {
+                faulty_zh_hans: 'zh_hans',
+                expert_zh_hans_m4: 'zh_hans',
+                expert_zh_hant_m4: 'zh_hant',
+                expert_en_m4: 'en',
+              },
+              fixedWeights: {
+                faulty_zh_hans: 0.25,
+                expert_zh_hans_m4: 0.25,
+                expert_zh_hant_m4: 0.25,
+                expert_en_m4: 0.25,
+              },
+              scriptLosses: {
+                zh_hans: { faulty_zh_hans: 0.05, expert_zh_hans_m4: 1.5, expert_zh_hant_m4: 2.0, expert_en_m4: 3.0 },
+                zh_hant: { faulty_zh_hans: 2.0, expert_zh_hans_m4: 2.0, expert_zh_hant_m4: 0.1, expert_en_m4: 3.0 },
+                en: { faulty_zh_hans: 3.0, expert_zh_hans_m4: 3.0, expert_zh_hant_m4: 3.0, expert_en_m4: 0.1 },
+                mixed: { faulty_zh_hans: 1.5, expert_zh_hans_m4: 1.0, expert_zh_hant_m4: 1.0, expert_en_m4: 1.0 },
+              },
+              gatingTemperature: 0.1,
+              tokenAlpha: 0.35,
+              sparseTop1Threshold: 0.85,
+              calibrationSize: 16,
+            });
+            const btCot = new AddressCotExecutor({ engine: btEngine });
+            const btRes = btCot.parse('江苏省南京市鼓楼区湖南路街道中山北路18号3栋502室210009');
+            const backtrackOk =
+              btRes.trace.backtrackCount === 1 &&
+              btRes.trace.failedExperts.includes('faulty_zh_hans') &&
+              btRes.fields.ADMIN2?.[0] === '南京市';
+
+            const emGain = cotGrouped.overall.fullAddressEm - m3Direct.overall.fullAddressEm;
+            const passed =
+              inferOk &&
+              backtrackOk &&
+              cotGrouped.overall.macroF1 > m3Direct.overall.macroF1 &&
+              emGain > 0.1 &&
+              cotGrouped.overall.avgLatencyMs < 5.0;
+
+            return {
+              passed,
+              expected: '4 步 CoT 显著提升 Macro-F1 与 Full-EM (>+10pp)，支持缺省省市补全、错别字规整与故障主专家自动回溯，延迟 < 5ms',
+              actual: `M3=${(m3Direct.overall.macroF1 * 100).toFixed(2)}%/${(m3Direct.overall.fullAddressEm * 100).toFixed(2)}% -> M4 CoT=${(cotGrouped.overall.macroF1 * 100).toFixed(2)}%/${(cotGrouped.overall.fullAddressEm * 100).toFixed(2)}% (EM +${(emGain * 100).toFixed(1)}pp, lat=${cotGrouped.overall.avgLatencyMs.toFixed(2)}ms)`,
+              detail: `inferOk=${inferOk}, backtrackOk=${backtrackOk}, failed=${btRes.trace.failedExperts.join(',')}`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_address_m5_transfer_cot_distill_and_ema_pruning',
+      name: '地址识别 M5：简→繁受控迁移、投毒零漂移回滚、CoT 轨迹蒸馏与 EMA 自动剪枝',
+      run: () =>
+        measureTest(
+          'test_address_m5_transfer_cot_distill_and_ema_pruning',
+          '地址识别 M5：简→繁受控迁移、投毒零漂移回滚、CoT 轨迹蒸馏与 EMA 自动剪枝',
+          '地址识别 M5',
+          () => {
+            const ds = buildM2AddressDataset({
+              seed: 202604,
+              trainPerScript: 56,
+              calPerScript: 18,
+              holdoutPerScript: 32,
+            });
+            const hansTrain = ds.train.filter((r) => r.example.script === 'zh_hans').map((r) => r.example);
+            const hantTrain = ds.train.filter((r) => r.example.script === 'zh_hant').map((r) => r.example);
+            const enTrain = ds.train.filter((r) => r.example.script === 'en').map((r) => r.example);
+            const hansHo = ds.independentHoldout.filter((r) => r.example.script === 'zh_hans');
+            const hantHo = ds.independentHoldout.filter((r) => r.example.script === 'zh_hant');
+
+            const teacherHans = new AddressSequenceTagger({
+              expertId: 'expert_zh_hans_m5',
+              scriptSpecialty: 'zh_hans',
+              hiddenDim: 48,
+              seed: 202604,
+            });
+            teacherHans.train(hansTrain, { epochs: 22, batchSize: 32, learningRate: 0.015, seed: 202604 });
+
+            const baseHant = new AddressSequenceTagger({
+              expertId: 'student_zh_hant_m5',
+              scriptSpecialty: 'zh_hant',
+              hiddenDim: 48,
+              seed: 202605,
+            });
+            baseHant.train(hantTrain, { epochs: 22, batchSize: 32, learningRate: 0.015, seed: 202605 });
+
+            const expertEn = new AddressSequenceTagger({
+              expertId: 'expert_en_m5',
+              scriptSpecialty: 'en',
+              hiddenDim: 48,
+              seed: 202606,
+            });
+            expertEn.train(enTrain, { epochs: 22, batchSize: 32, learningRate: 0.015, seed: 202606 });
+
+            // 1. Controlled transfer zh_hans -> zh_hant (Replay ON accepted vs Replay OFF rolled back)
+            const pktTransfer = emitSequenceKnowledgePacket({
+              teacher: teacherHans,
+              targetExpertId: 'student_zh_hant_m5',
+              queryTexts: [
+                ...hansTrain.slice(0, 40).map((e) => e.text),
+                ...ds.calibration.filter((r) => r.example.script === 'zh_hans').map((r) => r.example.text),
+              ],
+              includeSoftProbs: true,
+              packetId: 'pkt_m5_ts_hans_to_hant',
+            });
+
+            const stOn = baseHant.clone();
+            const guardOn = new AddressTransferGuard({ minTargetGain: 0.04, maxOldForgetting: 0.05 });
+            const resOn = guardOn.receiveAndLearn({
+              student: stOn,
+              packet: pktTransfer,
+              targetEvalRecords: hansHo,
+              oldEvalRecords: hantHo,
+              replayExamples: hantTrain.slice(0, 48),
+              enableReplay: true,
+              epochs: 20,
+              seed: 202604,
+            });
+
+            const stOff = baseHant.clone();
+            const guardOff = new AddressTransferGuard({ minTargetGain: 0.04, maxOldForgetting: 0.05 });
+            const resOff = guardOff.receiveAndLearn({
+              student: stOff,
+              packet: pktTransfer,
+              targetEvalRecords: hansHo,
+              oldEvalRecords: hantHo,
+              replayExamples: [],
+              enableReplay: false,
+              epochs: 20,
+              seed: 202604,
+            });
+
+            // 2. Poison defense (illegal_bioes rejected + label_flip rolled back with 0.0 drift)
+            const pGuard = new AddressTransferGuard({ minTargetGain: 0.03, maxOldForgetting: 0.04 });
+            const pIllegal = pGuard.receiveAndLearn({
+              student: stOff,
+              packet: buildPoisonedSequencePacket({
+                sourceExpertId: 'rogue_illegal',
+                targetExpertId: 'student_zh_hant_m5',
+                poisonedRecords: ds.poisonedSets.illegal_bioes,
+                packetId: 'pkt_ts_illegal',
+              }),
+              targetEvalRecords: hansHo,
+              oldEvalRecords: hantHo,
+            });
+            const pFlip = pGuard.receiveAndLearn({
+              student: stOff,
+              packet: buildPoisonedSequencePacket({
+                sourceExpertId: 'rogue_flip',
+                targetExpertId: 'student_zh_hant_m5',
+                poisonedRecords: ds.poisonedSets.label_flip,
+                packetId: 'pkt_ts_flip',
+              }),
+              targetEvalRecords: hansHo,
+              oldEvalRecords: hantHo,
+              replayExamples: hantTrain.slice(0, 20),
+              enableReplay: true,
+              epochs: 14,
+              seed: 202604,
+            });
+
+            // 3. 4-step CoT distillation into lightweight edge student
+            const cotEng = new AddressMultiExpertEngine({ experts: [teacherHans, baseHant, expertEn] });
+            cotEng.calibrate(ds.calibration);
+            const cotTeacher = new AddressCotExecutor({ engine: cotEng });
+            const edgeCold = new AddressSequenceTagger({
+              expertId: 'edge_ts_32',
+              scriptSpecialty: 'mixed',
+              hiddenDim: 32,
+              seed: 202604,
+            });
+            const seedReplay = ds.train.slice(0, 36).map((r) => r.example);
+            edgeCold.train(seedReplay, { epochs: 14, batchSize: 32, learningRate: 0.015, seed: 202604 });
+            const coldEval = ds.independentHoldout.slice(Math.floor(ds.independentHoldout.length / 2));
+            const adaptQueries = [
+              ...ds.calibration.map((r) => r.example.text),
+              ...ds.independentHoldout.slice(0, Math.floor(ds.independentHoldout.length / 2)).map((r) => r.example.text),
+            ];
+            const pktCot = emitCotSequenceKnowledgePacket({
+              cotTeacher,
+              sourceExpertId: 'cot_teacher_4step',
+              targetExpertId: 'edge_ts_32',
+              queryTexts: adaptQueries,
+              packetId: 'pkt_ts_cot_distill',
+            });
+            const edgeDistilled = edgeCold.clone();
+            const distillRes = new AddressTransferGuard({ minTargetGain: 0.03, maxOldForgetting: 0.1 }).receiveAndLearn({
+              student: edgeDistilled,
+              packet: pktCot,
+              targetEvalRecords: coldEval,
+              replayExamples: seedReplay.slice(0, 20),
+              enableReplay: true,
+              epochs: 18,
+              batchSize: 48,
+              learningRate: 0.014,
+              seed: 202604,
+            });
+
+            // 4. Step-3 backtrack -> EMA pruning of faulty canary primary
+            const faulty = new AddressSequenceTagger({
+              expertId: 'faulty_canary_hans_ts',
+              scriptSpecialty: 'zh_hans',
+              hiddenDim: 48,
+              seed: 99999,
+            });
+            const emaEng = new AddressMultiExpertEngine({
+              experts: [faulty, teacherHans, baseHant, expertEn],
+            });
+            emaEng.loadCalibration({
+              contractId: emaEng.contract.contractId,
+              expertIds: ['faulty_canary_hans_ts', 'expert_zh_hans_m5', 'student_zh_hant_m5', 'expert_en_m5'],
+              expertSpecialties: {
+                faulty_canary_hans_ts: 'zh_hans',
+                expert_zh_hans_m5: 'zh_hans',
+                student_zh_hant_m5: 'zh_hant',
+                expert_en_m5: 'en',
+              },
+              fixedWeights: {
+                faulty_canary_hans_ts: 0.25,
+                expert_zh_hans_m5: 0.25,
+                student_zh_hant_m5: 0.25,
+                expert_en_m5: 0.25,
+              },
+              scriptLosses: {
+                zh_hans: { faulty_canary_hans_ts: 0.05, expert_zh_hans_m5: 0.8, student_zh_hant_m5: 2.0, expert_en_m5: 3.0 },
+                zh_hant: { faulty_canary_hans_ts: 2.0, expert_zh_hans_m5: 2.0, student_zh_hant_m5: 0.1, expert_en_m5: 3.0 },
+                en: { faulty_canary_hans_ts: 3.0, expert_zh_hans_m5: 3.0, student_zh_hant_m5: 3.0, expert_en_m5: 0.1 },
+                mixed: { faulty_canary_hans_ts: 1.5, expert_zh_hans_m5: 1.0, student_zh_hant_m5: 1.0, expert_en_m5: 1.0 },
+              },
+              gatingTemperature: 0.1,
+              tokenAlpha: 0.35,
+              sparseTop1Threshold: 0.85,
+              calibrationSize: 18,
+            });
+            const emaOrch = new AddressCotEmaOrchestrator({ engine: emaEng });
+            const emaRep = emaOrch.runProbeAndSteadyEval(hansHo.slice(0, 14), hansHo.slice(14, 30));
+
+            const transferOk =
+              resOn.status === 'ACCEPTED' &&
+              resOn.postTargetF1 > resOn.preTargetF1 + 0.08 &&
+              resOff.status === 'ROLLED_BACK' &&
+              resOff.probeMaxDiff === 0;
+            const poisonOk =
+              pIllegal.status === 'REJECTED_VALIDATION' &&
+              pFlip.status === 'ROLLED_BACK' &&
+              pIllegal.probeMaxDiff === 0 &&
+              pFlip.probeMaxDiff === 0;
+            const distillOk =
+              distillRes.status === 'ACCEPTED' &&
+              distillRes.postTargetF1 > distillRes.preTargetF1 + 0.05;
+            const emaOk =
+              emaRep.prunedEdges.includes('faulty_canary_hans_ts->zh_hans') &&
+              emaRep.steadyBacktrackRate === 0 &&
+              emaRep.steadyAvgCalls < emaRep.probeAvgCalls &&
+              emaRep.steadyAvgCalls <= 1.35;
+
+            const passed = transferOk && poisonOk && distillOk && emaOk;
+            return {
+              passed,
+              expected: '简→繁迁移接受且无 Replay 回滚，投毒 100% 零漂移拦截，CoT 蒸馏提升边缘学生，EMA 自动剪除故障边使稳态回溯=0%',
+              actual: `transfer=${(resOn.preTargetF1 * 100).toFixed(1)}%->${(resOn.postTargetF1 * 100).toFixed(1)}% (off=${resOff.status}), distill=${(distillRes.preTargetF1 * 100).toFixed(1)}%->${(distillRes.postTargetF1 * 100).toFixed(1)}%, emaSteadyBt=${(emaRep.steadyBacktrackRate * 100).toFixed(1)}%`,
+              detail: `poisonBlocked=${poisonOk}, pruned=[${emaRep.prunedEdges.join(',')}], steadyCalls=${emaRep.steadyAvgCalls.toFixed(2)}`,
             };
           }
         ),

@@ -1,0 +1,859 @@
+import { AddressInferenceStrategy, AddressMultiExpertEngine } from './addressEnsemble';
+import {
+  AddressGazetteer,
+  HierarchyVerificationResult,
+  loadAddressGazetteer,
+} from './addressGazetteer';
+import {
+  ADDRESS_SLOTS,
+  AddressSlot,
+  AddressSpan,
+  AddressToken,
+  ScriptProfile,
+  bioesToSpans,
+  detectScriptProfile,
+  spansToBioes,
+  tokenizeAddress,
+} from './addressSchema';
+
+const TRAILING_NOISE_PATTERNS: readonly RegExp[] = [
+  /(?:（[^）]{2,40}）|\([^)]{2,40}\)|【[^】]{2,40}】|\[[^\]]{2,40}\])$/,
+  /(?:(?<=[室楼樓座栋棟幢房户戶舖号號\s])[\u4e00-\u9fff]{1,2}(?:先生|女士|小姐|生)(?:收|轉交|转交).*)$/,
+  /(?:(?<=[室楼樓座栋棟幢房户戶舖号號\s])[^\s室楼樓座栋棟幢房户戶舖号號0-9A-Za-z]{2,3}\s+Tel\s*[:：]?.*)$/i,
+  /(?:\s*(?:Attn|Tel|Phone|c\/o)\s*[:：]?.*)$/i,
+  /(?:\s*(?:备注|備註)\s*[:：].*)$/,
+];
+
+const EN_UNIT_WORDS = new Set([
+  'apt',
+  'apt.',
+  'suite',
+  'ste',
+  'ste.',
+  'unit',
+  'flat',
+  'fl',
+  'fl.',
+  'rm',
+  'bldg',
+  'block',
+  'tower',
+]);
+
+const EN_ROAD_SUFFIXES = new Set([
+  'st',
+  'st.',
+  'street',
+  'ave',
+  'ave.',
+  'avenue',
+  'rd',
+  'rd.',
+  'road',
+  'blvd',
+  'blvd.',
+  'boulevard',
+  'dr',
+  'dr.',
+  'drive',
+  'ln',
+  'ln.',
+  'lane',
+  'pkwy',
+  'parkway',
+  'pl',
+  'way',
+]);
+
+const EN_UPPER_KEEP = new Set([
+  'ny',
+  'ca',
+  'wa',
+  'tx',
+  'ma',
+  'il',
+  'fl',
+  'co',
+  'on',
+  'bc',
+  'qc',
+  'nsw',
+  'vic',
+  'qld',
+  'usa',
+  'us',
+  'uk',
+  'au',
+  'hk',
+  'tw',
+  'cn',
+]);
+
+export interface AddressReasoningStep {
+  stepId: string;
+  stepName: string;
+  executorId: string;
+  passed: boolean;
+  confidence: number;
+  backtracked: boolean;
+  durationMs: number;
+  summary: string;
+  warnings: string[];
+}
+
+export interface AddressReasoningTrace {
+  steps: AddressReasoningStep[];
+  backtrackCount: number;
+  failedExperts: string[];
+  totalExpertCalls: number;
+  totalLatencyMs: number;
+}
+
+export interface AddressCotResult {
+  rawText: string;
+  normalizedText: string;
+  coreText: string;
+  scriptProfile: ScriptProfile;
+  tokens: AddressToken[];
+  tags: string[];
+  spans: AddressSpan[];
+  fields: Record<string, string[]>;
+  standardizedFields: Record<string, string>;
+  inferredFields: Record<string, string>;
+  bilingualRoadAlt: string | null;
+  hierarchyVerification: HierarchyVerificationResult;
+  trace: AddressReasoningTrace;
+}
+
+function toHalfwidth1to1(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const code = ch.charCodeAt(0);
+    if (code === 0x3000) {
+      out += ' ';
+    } else if (code >= 0xff01 && code <= 0xff5e) {
+      if (ch === '（' || ch === '）') out += ch;
+      else out += String.fromCharCode(code - 0xfee0);
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function repairTypos1to1(text: string): [string, string[]] {
+  let repaired = text;
+  const fixes: string[] = [];
+  for (const [wrong, right] of [
+    ['街到', '街道'],
+    ['大到', '大道'],
+  ] as const) {
+    if (repaired.includes(wrong)) {
+      repaired = repaired.split(wrong).join(right);
+      fixes.push(`${wrong}->${right}`);
+    }
+  }
+  const r1 = repaired.replace(/([0-9A-Za-z])冻/g, '$1栋');
+  if (r1 !== repaired) {
+    fixes.push('冻->栋');
+    repaired = r1;
+  }
+  const r2 = repaired.replace(/([0-9])豪/g, '$1号');
+  if (r2 !== repaired) {
+    fixes.push('豪->号');
+    repaired = r2;
+  }
+  const r3 = repaired.replace(/([\u4e00-\u9fff])录([0-9])/g, '$1路$2');
+  if (r3 !== repaired) {
+    fixes.push('录->路');
+    repaired = r3;
+  }
+  return [repaired, fixes];
+}
+
+function normalizeEnCase1to1(text: string): [string, boolean] {
+  const letters: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) letters.push(c);
+  }
+  if (letters.length < 6) return [text, false];
+  const allUpper = letters.every((c) => c >= 'A' && c <= 'Z');
+  const allLower = letters.every((c) => c >= 'a' && c <= 'z');
+  if (!allUpper && !allLower) return [text, false];
+
+  const fixed = text.replace(/[A-Za-z]+/g, (w, offset: number) => {
+    const low = w.toLowerCase();
+    if (EN_UPPER_KEEP.has(low)) return w.toUpperCase();
+    const prevD = offset > 0 && text[offset - 1] >= '0' && text[offset - 1] <= '9';
+    const end = offset + w.length;
+    const nextD = end < text.length && text[end] >= '0' && text[end] <= '9';
+    if (prevD || nextD) return w.toUpperCase();
+    return w[0].toUpperCase() + w.slice(1).toLowerCase();
+  });
+  return [fixed, true];
+}
+
+function extractTrailingNoiseSpan(text: string): [string, [number, number] | null] {
+  let curEnd = text.length;
+  let foundStart: number | null = null;
+  for (let iter = 0; iter < 2; iter++) {
+    const sub = text.slice(0, curEnd).trimEnd();
+    let matched = false;
+    for (const pat of TRAILING_NOISE_PATTERNS) {
+      const m = pat.exec(sub);
+      if (m && m.index >= 4) {
+        let ns = m.index;
+        while (ns < sub.length && /\s/.test(sub[ns])) ns += 1;
+        if (ns < sub.length) {
+          foundStart = ns;
+          curEnd = ns;
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) break;
+  }
+  if (foundStart === null) return [text, null];
+  let coreEnd = foundStart;
+  while (coreEnd > 0 && /\s/.test(text[coreEnd - 1])) coreEnd -= 1;
+  return [text.slice(0, coreEnd), [foundStart, text.trimEnd().length]];
+}
+
+export class AddressCotExecutor {
+  public readonly engine: AddressMultiExpertEngine;
+  public readonly gazetteer: AddressGazetteer;
+  public readonly draftStrategy: AddressInferenceStrategy;
+  public readonly confidenceThreshold: number;
+  public readonly enableStep1Denoise: boolean;
+  public readonly enableStep3Repair: boolean;
+  public readonly enableStep3Backtrack: boolean;
+
+  private readonly knownAdmin2 = new Set<string>();
+  private readonly knownAdmin3 = new Set<string>();
+  private readonly enAdmin1Set = new Set<string>();
+  private readonly enAdmin2Set = new Set<string>();
+  private readonly enCountrySet = new Set<string>();
+
+  constructor(params: {
+    engine: AddressMultiExpertEngine;
+    gazetteer?: AddressGazetteer;
+    draftStrategy?: AddressInferenceStrategy;
+    confidenceThreshold?: number;
+    enableStep1Denoise?: boolean;
+    enableStep3Repair?: boolean;
+    enableStep3Backtrack?: boolean;
+  }) {
+    this.engine = params.engine;
+    this.gazetteer = params.gazetteer ?? loadAddressGazetteer();
+    this.draftStrategy = params.draftStrategy ?? 'top2_gating';
+    this.confidenceThreshold = params.confidenceThreshold ?? 0.62;
+    this.enableStep1Denoise = params.enableStep1Denoise ?? true;
+    this.enableStep3Repair = params.enableStep3Repair ?? true;
+    this.enableStep3Backtrack = params.enableStep3Backtrack ?? true;
+    this.buildGazetteerSets();
+  }
+
+  private buildGazetteerSets(): void {
+    const raw = this.gazetteer.raw;
+    for (const r of raw.zh_hans.regions) {
+      this.knownAdmin2.add(r.admin2);
+      this.knownAdmin2.add(r.admin2_short);
+      for (const d of r.districts) this.knownAdmin3.add(d.admin3);
+    }
+    for (const r of raw.zh_hant.regions) {
+      this.knownAdmin2.add(r.admin2);
+      for (const d of r.districts) this.knownAdmin3.add(d.admin3);
+    }
+    for (const r of raw.en.regions) {
+      this.enCountrySet.add(r.country.toLowerCase());
+      this.enCountrySet.add(r.country_alt.toLowerCase());
+      this.enAdmin1Set.add(r.admin1.toLowerCase());
+      this.enAdmin1Set.add(r.admin1_full.toLowerCase());
+      this.enAdmin2Set.add(r.admin2.toLowerCase());
+    }
+    for (const [abbr, full] of Object.entries(raw.en.state_abbreviations)) {
+      this.enAdmin1Set.add(abbr.toLowerCase());
+      this.enAdmin1Set.add(full.toLowerCase());
+    }
+  }
+
+  private runDraftOnCore(
+    rawText: string,
+    normText: string,
+    coreText: string,
+    noiseSpan: [number, number] | null,
+    strategy: AddressInferenceStrategy,
+    forcedExpertId: string | null = null
+  ): {
+    tokens: AddressToken[];
+    tags: string[];
+    spans: AddressSpan[];
+    confidence: number;
+    selectedExperts: string[];
+    calls: number;
+  } {
+    const allTokens = tokenizeAddress(rawText);
+    let coreTags: string[];
+    let coreConf: number;
+    let selExperts: string[];
+    let calls: number;
+
+    if (forcedExpertId !== null) {
+      const exp = this.engine.experts.get(forcedExpertId)!;
+      const res = exp.parse(coreText, true);
+      coreTags = res.tags;
+      coreConf = res.avgConfidence;
+      selExperts = [forcedExpertId];
+      calls = 1;
+    } else {
+      const res = this.engine.predict(coreText, strategy, true);
+      coreTags = res.tags;
+      coreConf = res.avgConfidence;
+      selExperts = res.selectedExperts;
+      calls = res.expertCalls;
+    }
+
+    const coreTokCount = tokenizeAddress(coreText).length;
+    let mergedTags: string[];
+    if (noiseSpan !== null && coreTokCount <= allTokens.length) {
+      mergedTags = [...coreTags];
+      const rem = allTokens.length - coreTokCount;
+      if (rem === 1) {
+        mergedTags.push('S-POI_NOISE');
+      } else if (rem >= 2) {
+        mergedTags.push('B-POI_NOISE');
+        for (let k = 0; k < rem - 2; k++) mergedTags.push('I-POI_NOISE');
+        mergedTags.push('E-POI_NOISE');
+      }
+    } else if (coreTags.length === allTokens.length) {
+      mergedTags = [...coreTags];
+    } else {
+      const fullRes = this.engine.predict(normText, strategy, true);
+      mergedTags = [...fullRes.tags];
+      coreConf = fullRes.avgConfidence;
+      selExperts = fullRes.selectedExperts;
+      calls = fullRes.expertCalls;
+    }
+
+    return {
+      tokens: allTokens,
+      tags: mergedTags,
+      spans: bioesToSpans(rawText, allTokens, mergedTags),
+      confidence: coreConf,
+      selectedExperts: selExperts,
+      calls,
+    };
+  }
+
+  private repairSpansWithGazetteer(
+    rawText: string,
+    tokens: readonly AddressToken[],
+    spans: readonly AddressSpan[],
+    profile: ScriptProfile
+  ): [AddressSpan[], string[]] {
+    let repaired: AddressSpan[] = [];
+    const notes: string[] = [];
+
+    if (
+      profile.dominant === 'zh_hans' ||
+      profile.dominant === 'zh_hant' ||
+      profile.dominant === 'mixed'
+    ) {
+      let idx = 0;
+      while (idx < spans.length) {
+        const sp = spans[idx];
+        if (sp.slot === 'ADMIN3' && !this.knownAdmin3.has(sp.text)) {
+          let splitDone = false;
+          for (let cut = 2; cut < sp.text.length - 1; cut++) {
+            const left = sp.text.slice(0, cut);
+            const right = sp.text.slice(cut);
+            if (this.knownAdmin2.has(left) && this.knownAdmin3.has(right)) {
+              repaired.push({ slot: 'ADMIN2', start: sp.start, end: sp.start + cut, text: left });
+              repaired.push({ slot: 'ADMIN3', start: sp.start + cut, end: sp.end, text: right });
+              notes.push(`拆分合并区划: ${sp.text}->${left}/${right}`);
+              splitDone = true;
+              break;
+            }
+          }
+          if (splitDone) {
+            idx += 1;
+            continue;
+          }
+        }
+
+        if (idx + 1 < spans.length) {
+          const spNext = spans[idx + 1];
+          const gap = rawText.slice(sp.end, spNext.start);
+          if ((sp.end === spNext.start || /^\s*$/.test(gap)) && sp.slot !== 'COUNTRY') {
+            const combined = rawText.slice(sp.start, spNext.end);
+            let pairDone = false;
+            for (let cut = 2; cut < combined.length - 1; cut++) {
+              const leftRaw = combined.slice(0, cut);
+              const rightRaw = combined.slice(cut);
+              const left = leftRaw.trim();
+              const right = rightRaw.trim();
+              if (this.knownAdmin2.has(left) && this.knownAdmin3.has(right)) {
+                const lStart = sp.start + (leftRaw.length - leftRaw.trimStart().length);
+                const lEnd = lStart + left.length;
+                const rStart = sp.start + cut + (rightRaw.length - rightRaw.trimStart().length);
+                const rEnd = rStart + right.length;
+                if (!(sp.slot === 'ADMIN2' && spNext.slot === 'ADMIN3' && sp.text === left)) {
+                  repaired.push({ slot: 'ADMIN2', start: lStart, end: lEnd, text: rawText.slice(lStart, lEnd) });
+                  repaired.push({ slot: 'ADMIN3', start: rStart, end: rEnd, text: rawText.slice(rStart, rEnd) });
+                  notes.push(`校正区划边界: ${sp.text}+${spNext.text}->${left}/${right}`);
+                  pairDone = true;
+                  break;
+                }
+              }
+            }
+            if (pairDone) {
+              idx += 2;
+              continue;
+            }
+          }
+        }
+
+        if (
+          sp.slot !== 'ADMIN2' &&
+          sp.slot !== 'COUNTRY' &&
+          sp.slot !== 'POI_NOISE' &&
+          this.knownAdmin2.has(sp.text)
+        ) {
+          repaired.push({ slot: 'ADMIN2', start: sp.start, end: sp.end, text: sp.text });
+          notes.push(`槽位修正: ${sp.slot}->ADMIN2(${sp.text})`);
+          idx += 1;
+          continue;
+        }
+
+        repaired.push(sp);
+        idx += 1;
+      }
+    } else {
+      repaired = [...spans];
+    }
+
+    if (profile.dominant === 'en') {
+      const coreSpans = repaired.filter((s) => s.slot !== 'POI_NOISE');
+      const noiseSpans = repaired.filter((s) => s.slot === 'POI_NOISE');
+      const noiseStart =
+        noiseSpans.length > 0 ? Math.min(...noiseSpans.map((s) => s.start)) : rawText.length;
+      const coreToks = tokens.filter((t) => t.end <= noiseStart);
+      const tokTags = spansToBioes(coreToks, coreSpans);
+      const tokSlots: Array<AddressSlot | null> = tokTags.map((t) =>
+        t === 'O' ? null : (t.slice(t.indexOf('-') + 1) as AddressSlot)
+      );
+
+      let countryHint: string | null = null;
+      const nCt = coreToks.length;
+      if (nCt >= 2) {
+        const tail2 = `${coreToks[nCt - 2].text} ${coreToks[nCt - 1].text}`.toLowerCase();
+        if (this.enCountrySet.has(tail2)) {
+          countryHint = tail2;
+          tokSlots[nCt - 2] = 'COUNTRY';
+          tokSlots[nCt - 1] = 'COUNTRY';
+        }
+      }
+      if (countryHint === null && nCt >= 1 && this.enCountrySet.has(coreToks[nCt - 1].text.toLowerCase())) {
+        countryHint = coreToks[nCt - 1].text.toLowerCase();
+        if (tokSlots[nCt - 1] !== 'COUNTRY') notes.push(`修正国家槽位: ${coreToks[nCt - 1].text}`);
+        tokSlots[nCt - 1] = 'COUNTRY';
+      }
+
+      let roadEndIdx = -1;
+      for (let i = 0; i < nCt; i++) {
+        if (EN_ROAD_SUFFIXES.has(coreToks[i].text.toLowerCase())) {
+          roadEndIdx = i;
+          if (i + 1 < nCt && coreToks[i + 1].text === '.') roadEndIdx = i + 1;
+        }
+      }
+      const geoStart = roadEndIdx >= 0 ? roadEndIdx + 1 : 0;
+
+      let i = geoStart;
+      while (i < nCt) {
+        if (coreToks[i].kind === 'punct') {
+          tokSlots[i] = null;
+          i += 1;
+          continue;
+        }
+        if (tokSlots[i] === 'COUNTRY') {
+          i += 1;
+          continue;
+        }
+
+        if (
+          i + 2 < nCt &&
+          coreToks[i].kind === 'digit' &&
+          coreToks[i + 1].text === '-' &&
+          coreToks[i + 2].kind === 'digit'
+        ) {
+          const candZip4 = `${coreToks[i].text}-${coreToks[i + 2].text}`;
+          if (this.gazetteer.validatePostcode(candZip4, countryHint ?? 'USA')) {
+            if (tokSlots[i] !== 'POSTCODE' || tokSlots[i + 1] !== 'POSTCODE' || tokSlots[i + 2] !== 'POSTCODE') {
+              notes.push(`修正ZIP+4邮编: ${candZip4}`);
+            }
+            tokSlots[i] = tokSlots[i + 1] = tokSlots[i + 2] = 'POSTCODE';
+            i += 3;
+            continue;
+          }
+        }
+
+        let matchedPcEnd = -1;
+        for (const spanLen of [6, 5, 4, 3, 2]) {
+          if (i + spanLen <= nCt) {
+            const rawSub = rawText.slice(coreToks[i].start, coreToks[i + spanLen - 1].end);
+            if (rawSub.length <= 10 && rawSub.includes(' ') && this.gazetteer.validatePostcode(rawSub, countryHint)) {
+              matchedPcEnd = i + spanLen;
+              break;
+            }
+          }
+        }
+        if (matchedPcEnd > 0) {
+          const rawSub = rawText.slice(coreToks[i].start, coreToks[matchedPcEnd - 1].end);
+          for (let k = i; k < matchedPcEnd; k++) {
+            if (tokSlots[k] !== 'POSTCODE') {
+              notes.push(`修正字母数字邮编: ${rawSub}`);
+              break;
+            }
+          }
+          for (let k = i; k < matchedPcEnd; k++) tokSlots[k] = 'POSTCODE';
+          i = matchedPcEnd;
+          continue;
+        }
+
+        if (coreToks[i].kind === 'digit' && this.gazetteer.validatePostcode(coreToks[i].text, countryHint)) {
+          if (tokSlots[i] !== 'POSTCODE') notes.push(`修正数字邮编: ${coreToks[i].text}`);
+          tokSlots[i] = 'POSTCODE';
+          i += 1;
+          continue;
+        }
+
+        if (i + 1 < nCt) {
+          const bi = `${coreToks[i].text} ${coreToks[i + 1].text}`.toLowerCase();
+          if (this.enAdmin2Set.has(bi)) {
+            if (tokSlots[i] !== 'ADMIN2' || tokSlots[i + 1] !== 'ADMIN2') notes.push(`修正英文城市: ${bi}`);
+            tokSlots[i] = tokSlots[i + 1] = 'ADMIN2';
+            i += 2;
+            continue;
+          }
+          if (this.enAdmin1Set.has(bi)) {
+            if (tokSlots[i] !== 'ADMIN1' || tokSlots[i + 1] !== 'ADMIN1') notes.push(`修正英文州/省: ${bi}`);
+            tokSlots[i] = tokSlots[i + 1] = 'ADMIN1';
+            i += 2;
+            continue;
+          }
+        }
+
+        const lowW = coreToks[i].text.toLowerCase();
+        if (this.enAdmin2Set.has(lowW) && !EN_UNIT_WORDS.has(lowW)) {
+          if (tokSlots[i] !== 'ADMIN2') notes.push(`修正英文城市: ${coreToks[i].text}`);
+          tokSlots[i] = 'ADMIN2';
+          i += 1;
+          continue;
+        }
+        if (this.enAdmin1Set.has(lowW) && !EN_UNIT_WORDS.has(lowW)) {
+          if (tokSlots[i] !== 'ADMIN1') notes.push(`修正英文州/省: ${coreToks[i].text}`);
+          tokSlots[i] = 'ADMIN1';
+          i += 1;
+          continue;
+        }
+
+        i += 1;
+      }
+
+      const rebuiltCore: AddressSpan[] = [];
+      let curSlot: AddressSlot | null = null;
+      let curStart = -1;
+      let curEnd = -1;
+      for (let k = 0; k < coreToks.length; k++) {
+        const tk = coreToks[k];
+        const sl = tokSlots[k];
+        if (sl !== curSlot) {
+          if (curSlot !== null) {
+            rebuiltCore.push({ slot: curSlot, start: curStart, end: curEnd, text: rawText.slice(curStart, curEnd) });
+          }
+          if (sl !== null) {
+            curSlot = sl;
+            curStart = tk.start;
+            curEnd = tk.end;
+          } else {
+            curSlot = null;
+          }
+        } else if (sl !== null) {
+          curEnd = tk.end;
+        }
+      }
+      if (curSlot !== null) {
+        rebuiltCore.push({ slot: curSlot, start: curStart, end: curEnd, text: rawText.slice(curStart, curEnd) });
+      }
+      repaired = [...rebuiltCore, ...noiseSpans];
+    }
+
+    return [repaired, notes];
+  }
+
+  public parse(rawText: string, strategy?: AddressInferenceStrategy): AddressCotResult {
+    const tAll = performance.now();
+    const useStrategy = strategy ?? this.draftStrategy;
+    const steps: AddressReasoningStep[] = [];
+    const failedExperts: string[] = [];
+    let totalCalls = 0;
+    let backtrackCount = 0;
+
+    // Step 1
+    const t1 = performance.now();
+    const step1Warnings: string[] = [];
+    let normText = rawText;
+    let coreText = rawText;
+    let noiseSpan: [number, number] | null = null;
+    let coreProfile: ScriptProfile;
+    let summary1: string;
+
+    if (this.enableStep1Denoise) {
+      normText = toHalfwidth1to1(rawText);
+      const [repNorm, typoFixes] = repairTypos1to1(normText);
+      normText = repNorm;
+      [coreText, noiseSpan] = extractTrailingNoiseSpan(normText);
+      coreProfile = detectScriptProfile(coreText);
+      let caseFixed = false;
+      if (coreProfile.dominant === 'en') {
+        [coreText, caseFixed] = normalizeEnCase1to1(coreText);
+      }
+      summary1 = `script=${coreProfile.dominant}, noise=${noiseSpan ? 'yes' : 'no'}, typos=${typoFixes.length}, case_norm=${caseFixed}`;
+      if (typoFixes.length > 0) step1Warnings.push(`错别字规范化: ${typoFixes.join(', ')}`);
+      if (noiseSpan !== null) step1Warnings.push(`剥离尾部噪声[${noiseSpan[0]}:${noiseSpan[1]}]`);
+    } else {
+      coreProfile = detectScriptProfile(rawText);
+      summary1 = `passthrough script=${coreProfile.dominant}`;
+    }
+
+    steps.push({
+      stepId: 'step_1_normalize_denoise',
+      stepName: '规范化与去噪',
+      executorId: 'normalizer_v1',
+      passed: true,
+      confidence: 1.0,
+      backtracked: false,
+      durationMs: performance.now() - t1,
+      summary: summary1,
+      warnings: step1Warnings,
+    });
+
+    // Step 2
+    const t2 = performance.now();
+    const draft = this.runDraftOnCore(rawText, normText, coreText, noiseSpan, useStrategy);
+    totalCalls += draft.calls;
+    const draftHver = this.gazetteer.verifyAdminHierarchy(draft.spans);
+    const hasCoreSlot = draft.spans.some(
+      (s) => s.slot === 'ROAD' || s.slot === 'ADMIN2' || s.slot === 'ADMIN3' || s.slot === 'HOUSE_NO'
+    );
+    const step2Passed = draftHver.valid && draft.confidence >= this.confidenceThreshold && hasCoreSlot;
+    const step2Warnings = [...draftHver.conflicts];
+    if (draft.confidence < this.confidenceThreshold) {
+      step2Warnings.push(`初稿置信度偏低: ${draft.confidence.toFixed(3)} < ${this.confidenceThreshold.toFixed(2)}`);
+    }
+    if (!hasCoreSlot) step2Warnings.push('初稿缺失核心地址槽位(ROAD/ADMIN2/ADMIN3/HOUSE_NO)');
+
+    steps.push({
+      stepId: 'step_2_draft_tagging',
+      stepName: '多专家序列标注初稿',
+      executorId: draft.selectedExperts.join('+'),
+      passed: step2Passed,
+      confidence: draft.confidence,
+      backtracked: false,
+      durationMs: performance.now() - t2,
+      summary: `strategy=${useStrategy}, experts=[${draft.selectedExperts.join(',')}], spans=${draft.spans.length}, conf=${draft.confidence.toFixed(3)}`,
+      warnings: step2Warnings,
+    });
+
+    // Step 3
+    const t3 = performance.now();
+    let curSpans = draft.spans;
+    let curTags = draft.tags;
+    let curConf = draft.confidence;
+    let curHver = draftHver;
+    const step3Warnings: string[] = [];
+    let step3Backtracked = false;
+    let step3Executor = 'gazetteer_verifier';
+
+    const tryBacktrack = (
+      baseSpans: readonly AddressSpan[],
+      baseConf: number,
+      baseHver: HierarchyVerificationResult
+    ): {
+      label: string;
+      tags: string[];
+      spans: AddressSpan[];
+      conf: number;
+      hver: HierarchyVerificationResult;
+    } | null => {
+      const altCands: Array<[string, string | null, AddressInferenceStrategy]> = [];
+      for (const [eid, exp] of this.engine.experts.entries()) {
+        if (draft.selectedExperts.includes(eid)) continue;
+        if (coreProfile.dominant === 'en' && (exp.scriptSpecialty === 'zh_hans' || exp.scriptSpecialty === 'zh_hant')) {
+          continue;
+        }
+        if ((coreProfile.dominant === 'zh_hans' || coreProfile.dominant === 'zh_hant') && exp.scriptSpecialty === 'en') {
+          continue;
+        }
+        altCands.push([eid, eid, useStrategy]);
+      }
+      if (useStrategy !== 'soft_gating') altCands.push(['soft_gating', null, 'soft_gating']);
+
+      const cmpTuple = (a: [number, number, number], b: [number, number, number]): boolean =>
+        a[0] < b[0] || (a[0] === b[0] && (a[1] < b[1] || (a[1] === b[1] && a[2] < b[2])));
+
+      const baseCore = baseSpans.some(
+        (s) => s.slot === 'ROAD' || s.slot === 'ADMIN2' || s.slot === 'ADMIN3' || s.slot === 'HOUSE_NO'
+      );
+      let bestScore: [number, number, number] = [baseHver.conflicts.length, baseCore ? 0 : 1, -baseConf];
+      let bestFound: {
+        label: string;
+        tags: string[];
+        spans: AddressSpan[];
+        conf: number;
+        hver: HierarchyVerificationResult;
+      } | null = null;
+
+      for (const [label, forcedId, altStrat] of altCands) {
+        const cand = this.runDraftOnCore(rawText, normText, coreText, noiseSpan, altStrat, forcedId);
+        totalCalls += cand.calls;
+        const cHver = this.gazetteer.verifyAdminHierarchy(cand.spans);
+        const cNonNoise = cand.spans.filter((s) => s.slot !== 'POI_NOISE');
+        const cCore = cNonNoise.some(
+          (s) => s.slot === 'ROAD' || s.slot === 'ADMIN2' || s.slot === 'ADMIN3' || s.slot === 'HOUSE_NO'
+        );
+        if (!cCore || cNonNoise.length < 2 || cand.confidence < Math.max(baseConf + 0.05, this.confidenceThreshold)) {
+          continue;
+        }
+        const score: [number, number, number] = [cHver.conflicts.length, 0, -cand.confidence];
+        if (cmpTuple(score, bestScore)) {
+          bestScore = score;
+          bestFound = { label, tags: cand.tags, spans: cand.spans, conf: cand.confidence, hver: cHver };
+        }
+      }
+      return bestFound;
+    };
+
+    if (this.enableStep3Backtrack && (draft.confidence < this.confidenceThreshold || !hasCoreSlot)) {
+      const bt = tryBacktrack(curSpans, curConf, curHver);
+      if (bt !== null) {
+        curTags = bt.tags;
+        curSpans = bt.spans;
+        curConf = bt.conf;
+        curHver = bt.hver;
+        step3Backtracked = true;
+        backtrackCount += 1;
+        failedExperts.push(...draft.selectedExperts);
+        step3Executor = `backtrack->${bt.label}`;
+        step3Warnings.push(
+          `触发步级回溯: ${draft.selectedExperts.join('+')} -> ${bt.label} (conf=${curConf.toFixed(3)})`
+        );
+      }
+    }
+
+    let repairNotes: string[] = [];
+    if (this.enableStep3Repair) {
+      [curSpans, repairNotes] = this.repairSpansWithGazetteer(rawText, draft.tokens, curSpans, coreProfile);
+      if (repairNotes.length > 0) {
+        curTags = spansToBioes(draft.tokens, curSpans);
+        curSpans = bioesToSpans(rawText, draft.tokens, curTags);
+        curHver = this.gazetteer.verifyAdminHierarchy(curSpans);
+        step3Warnings.push(...repairNotes);
+      }
+    }
+
+    if (this.enableStep3Backtrack && !step3Backtracked && !curHver.valid) {
+      const bt = tryBacktrack(curSpans, curConf, curHver);
+      if (bt !== null) {
+        curTags = bt.tags;
+        curSpans = bt.spans;
+        curConf = bt.conf;
+        curHver = bt.hver;
+        step3Backtracked = true;
+        backtrackCount += 1;
+        failedExperts.push(...draft.selectedExperts);
+        step3Executor = `backtrack->${bt.label}`;
+        step3Warnings.push(
+          `冲突触发步级回溯: ${draft.selectedExperts.join('+')} -> ${bt.label} (conf=${curConf.toFixed(3)})`
+        );
+      }
+    }
+
+    steps.push({
+      stepId: 'step_3_verify_repair_backtrack',
+      stepName: '层级校验与残差纠错',
+      executorId: step3Executor,
+      passed: curHver.valid,
+      confidence: curConf,
+      backtracked: step3Backtracked,
+      durationMs: performance.now() - t3,
+      summary: `valid=${curHver.valid}, conflicts=${curHver.conflicts.length}, repairs=${repairNotes.length}, inferred=${Object.keys(curHver.inferredMissing).length}`,
+      warnings: step3Warnings,
+    });
+
+    // Step 4
+    const t4 = performance.now();
+    const fields: Record<string, string[]> = {};
+    for (const sp of curSpans) {
+      if (!fields[sp.slot]) fields[sp.slot] = [];
+      fields[sp.slot].push(sp.text);
+    }
+
+    const standardizedFields: Record<string, string> = {};
+    for (const slot of ADDRESS_SLOTS) {
+      if (fields[slot]) {
+        const sp0 = curSpans.find((s) => s.slot === slot)!;
+        const valForNorm =
+          normText.length === rawText.length ? normText.slice(sp0.start, sp0.end) : fields[slot][0];
+        standardizedFields[slot] = this.gazetteer.normalizeSlotValue(slot, valForNorm);
+      }
+    }
+    for (const [k, v] of Object.entries(curHver.inferredMissing)) {
+      if (v && !standardizedFields[k]) standardizedFields[k] = v;
+    }
+
+    let bilingualRoadAlt: string | null = null;
+    if (standardizedFields.ROAD) {
+      bilingualRoadAlt =
+        this.gazetteer.lookupBilingualRoad(standardizedFields.ROAD) ??
+        (fields.ROAD ? this.gazetteer.lookupBilingualRoad(fields.ROAD[0]) : null);
+    }
+
+    steps.push({
+      stepId: 'step_4_standardize_output',
+      stepName: '跨语种标准化输出',
+      executorId: 'standardizer_v1',
+      passed: true,
+      confidence: curConf,
+      backtracked: false,
+      durationMs: performance.now() - t4,
+      summary: `slots=${Object.keys(fields).length}, standardized=${Object.keys(standardizedFields).length}, bilingual_alt=${bilingualRoadAlt ?? 'none'}`,
+      warnings: [],
+    });
+
+    return {
+      rawText,
+      normalizedText: normText,
+      coreText,
+      scriptProfile: coreProfile,
+      tokens: draft.tokens,
+      tags: curTags,
+      spans: curSpans,
+      fields,
+      standardizedFields,
+      inferredFields: { ...(curHver.inferredMissing as Record<string, string>) },
+      bilingualRoadAlt,
+      hierarchyVerification: curHver,
+      trace: {
+        steps,
+        backtrackCount,
+        failedExperts,
+        totalExpertCalls: totalCalls,
+        totalLatencyMs: performance.now() - tAll,
+      },
+    };
+  }
+}

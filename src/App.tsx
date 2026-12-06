@@ -81,7 +81,7 @@ export default function App() {
   const [testsRunning, setTestsRunning] = useState<boolean>(false);
   const [testProgress, setTestProgress] = useState<{ current: number; total: number }>({
     current: 0,
-    total: 25,
+    total: 27,
   });
   const [cotRunning, setCotRunning] = useState<boolean>(false);
   const [cotHierarchical, setCotHierarchical] = useState<CotAblationReport | null>(null);

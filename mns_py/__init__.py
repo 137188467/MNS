@@ -103,6 +103,21 @@ from .address_ensemble import (
     AddressMultiExpertEngine,
     AddressStrategyEvaluation,
 )
+from .address_cot import (
+    AddressCotExecutor,
+    AddressCotResult,
+    AddressReasoningStep,
+    AddressReasoningTrace,
+)
+from .address_lifecycle import (
+    AddressCotEmaOrchestrator,
+    AddressEdgeState,
+    AddressEmaFeedbackReport,
+    AddressTransferGuard,
+    AddressTransferResult,
+    build_poisoned_sequence_packet,
+    emit_cot_sequence_knowledge_packet,
+)
 from .orchestrator import CentralOrchestrator, DEFAULT_MNS_CONFIG
 
 __all__ = [
@@ -185,4 +200,15 @@ __all__ = [
     "AddressJointPrediction",
     "AddressMultiExpertEngine",
     "AddressStrategyEvaluation",
+    "AddressCotExecutor",
+    "AddressCotResult",
+    "AddressReasoningStep",
+    "AddressReasoningTrace",
+    "AddressCotEmaOrchestrator",
+    "AddressEdgeState",
+    "AddressEmaFeedbackReport",
+    "AddressTransferGuard",
+    "AddressTransferResult",
+    "build_poisoned_sequence_packet",
+    "emit_cot_sequence_knowledge_packet",
 ]
