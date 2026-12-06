@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+import copy
+import math
+import unittest
+
+from mns_py.crypto import compute_packet_checksum
+from mns_py.datasets import build_dataset_bundle, build_poisoned_packet
+from mns_py.mlp import HAS_NUMPY
+from mns_py.orchestrator import CentralOrchestrator
+from mns_py.types import MnsConfig, Sample
+
+
+class TestMns03Suite(unittest.TestCase):
+    """
+    MNS 0.3 自动化测试套件：同时兼容 `pytest -v mns_py/test_mns.py` 与 `python3 -m unittest`。
+    在 Google Colab (NumPy 开启) 环境下运行全量 1600/1200/1500 样本与 75/55 轮训练；
+    在无 NumPy 的纯 Python 环境下自动缩减局部测试样本规模并保持充足收敛轮次，确保快速精确验证。
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.teacher_epochs = 75 if HAS_NUMPY else 42
+        cls.student_epochs = 55 if HAS_NUMPY else 38
+
+    def _make_orch(
+        self,
+        *,
+        replay_enabled: bool = True,
+        replay_ratio: float = 0.30,
+        max_hops: int = 3,
+    ) -> CentralOrchestrator:
+        orch = CentralOrchestrator(
+            MnsConfig(
+                task_label="multiply",
+                seed=202603,
+                teacher_epochs=self.teacher_epochs,
+                student_transfer_epochs=self.student_epochs,
+                replay_enabled=replay_enabled,
+                replay_ratio=replay_ratio,
+                max_hops=max_hops,
+            )
+        )
+        if not HAS_NUMPY:
+            # 纯 Python 无 NumPy 时裁剪样本规模以保证快速执行同时保持足够收敛轮次
+            orch.datasets.teacher_train = orch.datasets.teacher_train[:400]
+            orch.datasets.transfer_query_ab = orch.datasets.transfer_query_ab[:300]
+            orch.datasets.transfer_query_bc = orch.datasets.transfer_query_bc[:300]
+            orch.datasets.student_b_old_train = orch.datasets.student_b_old_train[:250]
+            orch.datasets.student_c_old_train = orch.datasets.student_c_old_train[:250]
+            orch.datasets.independent_holdout = orch.datasets.independent_holdout[:400]
+            orch.get_expert("network_B").load_old_task_memory(orch.datasets.student_b_old_train)
+            orch.get_expert("network_C").load_old_task_memory(orch.datasets.student_c_old_train)
+        return orch
+
+    def test_01_valid_packet_accepted_and_improves_student_b(self) -> None:
+        orch = self._make_orch(replay_enabled=True, replay_ratio=0.30)
+        orch.train_baselines()
+        pkt, rep = orch.transfer_knowledge(
+            source_expert_id="network_A",
+            target_expert_id="network_B",
+            query_inputs=orch.datasets.transfer_query_ab,
+        )
+        self.assertTrue(rep.validation.valid)
+        self.assertEqual(rep.outcome, "ACCEPTED")
+        self.assertEqual(len(pkt.checksum), 64)
+        self.assertGreater(rep.new_task_improvement_pct, 80.0 if not HAS_NUMPY else 90.0)
+        self.assertLess(rep.new_task_mse_after, 0.015 if not HAS_NUMPY else 0.005)
+
+    def test_02_wrong_recipient_rejected_without_mutation(self) -> None:
+        orch = self._make_orch()
+        orch.train_baselines()
+        expert_a = orch.get_expert("network_A")
+        expert_b = orch.get_expert("network_B")
+        mse_before = expert_b.evaluate_mse(orch.datasets.independent_holdout)
+
+        wrong_pkt = expert_a.emit_knowledge_packet(
+            target_expert_id="network_C",
+            task_label="multiply",
+            query_inputs=orch.datasets.transfer_query_ab[:100],
+            max_hops=3,
+        )
+        rep = expert_b.receive_and_learn(
+            wrong_pkt,
+            new_task_holdout=orch.datasets.independent_holdout,
+            old_task_holdout=orch.datasets.student_b_old_holdout,
+            epochs=10,
+            replay_enabled=True,
+            replay_ratio=0.30,
+            max_forgetting_ratio=0.60,
+            forgetting_abs_tolerance=0.008,
+            min_improvement_ratio=0.10,
+        )
+        mse_after = expert_b.evaluate_mse(orch.datasets.independent_holdout)
+        self.assertEqual(rep.outcome, "REJECTED_VALIDATION")
+        self.assertFalse(rep.validation.valid)
+        self.assertLess(abs(mse_before - mse_after), 1e-12)
+
+    def test_03_corrupted_nan_range_duplicate_tampered_rejected(self) -> None:
+        orch = self._make_orch()
+        expert_a = orch.get_expert("network_A")
+        expert_b = orch.get_expert("network_B")
+        base_pkt = expert_a.emit_knowledge_packet(
+            target_expert_id="network_B",
+            task_label="multiply",
+            query_inputs=orch.datasets.transfer_query_ab[:80],
+            max_hops=3,
+        )
+
+        def _rehash(pkt):
+            pkt.checksum = compute_packet_checksum(
+                packet_id=pkt.packet_id,
+                source_expert_id=pkt.source_expert_id,
+                target_expert_id=pkt.target_expert_id,
+                model_version=pkt.model_version,
+                parent_knowledge_id=pkt.parent_knowledge_id,
+                knowledge_type=pkt.knowledge_type,
+                task_label=pkt.task_label,
+                created_at=pkt.created_at,
+                hop_count=pkt.hop_count,
+                max_hops=pkt.max_hops,
+                visited_experts=pkt.visited_experts,
+                samples=pkt.samples,
+            )
+
+        nan_pkt = copy.deepcopy(base_pkt)
+        nan_pkt.samples[0] = Sample(x=nan_pkt.samples[0].x, y=math.nan)
+
+        range_pkt = copy.deepcopy(base_pkt)
+        range_pkt.samples[0] = Sample(x=(9.5, 0.2), y=range_pkt.samples[0].y)
+        _rehash(range_pkt)
+
+        dup_pkt = copy.deepcopy(base_pkt)
+        for i in range(1, 40):
+            dup_pkt.samples[i] = Sample(x=dup_pkt.samples[0].x, y=dup_pkt.samples[0].y)
+        _rehash(dup_pkt)
+
+        tampered_pkt = copy.deepcopy(base_pkt)
+        tampered_pkt.samples[5] = Sample(x=tampered_pkt.samples[5].x, y=tampered_pkt.samples[5].y + 0.25)
+
+        for bad_pkt in (nan_pkt, range_pkt, dup_pkt, tampered_pkt):
+            res = expert_b.validate_knowledge_packet(bad_pkt)
+            self.assertFalse(res.valid)
+
+    def test_04_poisoned_packet_triggers_snapshot_rollback(self) -> None:
+        orch = self._make_orch()
+        orch.train_baselines()
+        expert_b = orch.get_expert("network_B")
+        ver_before = expert_b.model_version
+        probe_before = expert_b.predict((0.45, -0.65))
+
+        poisoned = build_poisoned_packet(
+            "network_A",
+            "network_B",
+            "multiply",
+            orch.datasets.transfer_query_ab,
+            3,
+        )
+        _, rep = orch.transfer_knowledge(
+            source_expert_id="network_A",
+            target_expert_id="network_B",
+            custom_packet=poisoned,
+        )
+        ver_after = expert_b.model_version
+        probe_after = expert_b.predict((0.45, -0.65))
+
+        self.assertEqual(rep.outcome, "ROLLED_BACK")
+        self.assertEqual(ver_before, ver_after)
+        self.assertLess(abs(probe_before - probe_after), 1e-12)
+
+    def test_05_replay_protects_old_task_within_threshold(self) -> None:
+        no_replay_orch = self._make_orch(replay_enabled=False, replay_ratio=0.0)
+        no_replay_orch.train_baselines()
+        _, no_replay_rep = no_replay_orch.transfer_knowledge(
+            source_expert_id="network_A",
+            target_expert_id="network_B",
+            query_inputs=no_replay_orch.datasets.transfer_query_ab,
+        )
+
+        replay_orch = self._make_orch(replay_enabled=True, replay_ratio=0.30)
+        replay_orch.train_baselines()
+        _, replay_rep = replay_orch.transfer_knowledge(
+            source_expert_id="network_A",
+            target_expert_id="network_B",
+            query_inputs=replay_orch.datasets.transfer_query_ab,
+        )
+
+        self.assertEqual(no_replay_rep.outcome, "ROLLED_BACK")
+        self.assertEqual(replay_rep.outcome, "ACCEPTED")
+        self.assertIsNotNone(replay_rep.old_task_mse_before)
+        self.assertIsNotNone(replay_rep.old_task_mse_after)
+        assert replay_rep.old_task_mse_before is not None and replay_rep.old_task_mse_after is not None
+        self.assertLessEqual(
+            replay_rep.old_task_mse_after,
+            replay_rep.old_task_mse_before * 1.6 + 0.008,
+        )
+
+    def test_06_multihop_provenance_chain_a_to_b_to_c(self) -> None:
+        orch = self._make_orch(replay_enabled=True, replay_ratio=0.30, max_hops=3)
+        orch.train_baselines()
+        hop1, hop2 = orch.run_multi_hop_propagation()
+
+        self.assertEqual(hop1[1].outcome, "ACCEPTED")
+        self.assertIsNotNone(hop2)
+        assert hop2 is not None
+        p1, _r1 = hop1
+        p2, r2 = hop2
+
+        self.assertEqual(r2.outcome, "ACCEPTED")
+        self.assertEqual(p1.hop_count, 1)
+        self.assertIsNone(p1.parent_knowledge_id)
+        self.assertEqual(p2.hop_count, 2)
+        self.assertEqual(p2.parent_knowledge_id, p1.packet_id)
+        self.assertEqual(len(p2.provenance_chain), 2)
+        self.assertEqual(p2.provenance_chain[0].expert_id, "network_A")
+        self.assertEqual(p2.provenance_chain[1].expert_id, "network_B")
+        self.assertLess(r2.new_task_mse_after, 0.02 if not HAS_NUMPY else 0.008)
+
+    def test_07_cycle_and_max_hop_guard(self) -> None:
+        orch = self._make_orch(max_hops=2)
+        expert_a = orch.get_expert("network_A")
+        expert_b = orch.get_expert("network_B")
+        expert_c = orch.get_expert("network_C")
+
+        p1 = expert_a.emit_knowledge_packet(
+            target_expert_id="network_B",
+            task_label="multiply",
+            query_inputs=orch.datasets.transfer_query_ab[:60],
+            max_hops=2,
+        )
+        cycle_pkt = expert_b.emit_knowledge_packet(
+            target_expert_id="network_A",
+            task_label="multiply",
+            query_inputs=orch.datasets.transfer_query_bc[:60],
+            max_hops=2,
+            parent_packet=p1,
+        )
+        self.assertFalse(expert_a.validate_knowledge_packet(cycle_pkt).valid)
+
+        overflow_pkt = expert_b.emit_knowledge_packet(
+            target_expert_id="network_C",
+            task_label="multiply",
+            query_inputs=orch.datasets.transfer_query_bc[:60],
+            max_hops=2,
+            parent_packet=cycle_pkt,
+        )
+        self.assertFalse(expert_c.validate_knowledge_packet(overflow_pkt).valid)
+
+    def test_08_holdout_disjoint_and_ema_updates(self) -> None:
+        bundle = build_dataset_bundle("multiply", 202603)
+        train_keys = {f"{s.x[0]:.6f},{s.x[1]:.6f}" for s in bundle.teacher_train}
+        overlap = sum(
+            1 for s in bundle.independent_holdout if f"{s.x[0]:.6f},{s.x[1]:.6f}" in train_keys
+        )
+        self.assertEqual(overlap, 0)
+
+        orch = self._make_orch()
+        orch.train_baselines()
+        w_before = next(
+            e.weight
+            for e in orch.get_connections()
+            if e.from_expert == "network_A" and e.to_expert == "network_B"
+        )
+        orch.run_multi_hop_propagation()
+        w_after = next(
+            e.weight
+            for e in orch.get_connections()
+            if e.from_expert == "network_A" and e.to_expert == "network_B"
+        )
+        self.assertGreater(w_after, w_before)
+        self.assertIn("network_A", orch.export_connections_json())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
