@@ -4,6 +4,13 @@ import copy
 import math
 import unittest
 
+from mns_py.cot import (
+    ChainExecutor,
+    ChainStepNode,
+    StepCandidate,
+    run_hierarchical_cot_ablation,
+    run_self_refine_cot_ablation,
+)
 from mns_py.crypto import compute_packet_checksum
 from mns_py.datasets import (
     build_composite_benchmark,
@@ -19,7 +26,7 @@ from mns_py.inference import (
 )
 from mns_py.mlp import HAS_NUMPY
 from mns_py.orchestrator import CentralOrchestrator
-from mns_py.types import MnsConfig, Sample
+from mns_py.types import MnsConfig, Sample, StepContract
 
 
 class TestMns04Suite(unittest.TestCase):
@@ -422,6 +429,81 @@ class TestMns04Suite(unittest.TestCase):
             by_strat["top2_gating"].gain_vs_best_single_pct,
             60.0 if not HAS_NUMPY else 70.0,
         )
+
+    def test_15_cot_step_contract_verification_and_backtracking(self) -> None:
+        c1 = StepContract(
+            step_id="step_1",
+            description="produce s1",
+            input_keys=("x1", "x2"),
+            output_key="s1",
+            value_range=(-2.0, 2.0),
+        )
+        c2 = StepContract(
+            step_id="step_2",
+            description="residual add",
+            input_keys=("x1", "s1"),
+            output_key="y",
+            value_range=(-4.0, 4.0),
+            combine_with_key="s1",
+        )
+        executor = ChainExecutor(
+            "unit_test_chain",
+            [
+                ChainStepNode(
+                    c1,
+                    [
+                        StepCandidate("bad_primary", lambda v: 9.9 if v[0] > 0 else v[0] * v[1]),
+                        StepCandidate("safe_fallback", lambda v: v[0] * v[1]),
+                    ],
+                ),
+                ChainStepNode(c2, [StepCandidate("delta_expert", lambda v: 0.5 * v[0])]),
+            ],
+        )
+        trace_ok = executor.run({"x1": -0.5, "x2": 0.4})
+        self.assertTrue(trace_ok.all_steps_verified)
+        self.assertEqual(trace_ok.backtrack_count, 0)
+        self.assertEqual(trace_ok.total_expert_calls, 2)
+        self.assertAlmostEqual(trace_ok.final_output, (-0.5 * 0.4) + 0.5 * (-0.5), places=6)
+
+        trace_bt = executor.run({"x1": 0.6, "x2": 0.5})
+        self.assertTrue(trace_bt.all_steps_verified)
+        self.assertEqual(trace_bt.backtrack_count, 1)
+        self.assertEqual(trace_bt.total_expert_calls, 3)
+        self.assertTrue(trace_bt.steps[0].backtracked)
+        self.assertEqual(trace_bt.steps[0].expert_id, "safe_fallback")
+        self.assertAlmostEqual(trace_bt.final_output, (0.6 * 0.5) + 0.5 * 0.6, places=6)
+
+    def test_16_hierarchical_cot_beats_direct_baselines(self) -> None:
+        report = run_hierarchical_cot_ablation(
+            seed=202603,
+            e2e_train_count=120 if not HAS_NUMPY else 200,
+            holdout_count=250 if not HAS_NUMPY else 800,
+            specialist_train_count=350 if not HAS_NUMPY else 900,
+            epochs=45 if not HAS_NUMPY else 85,
+        )
+        by_m = {m.method: m for m in report.methods}
+        self.assertLess(by_m["cot_scheduled"].holdout_mse, by_m["direct_mlp"].holdout_mse)
+        self.assertLess(by_m["cot_scheduled"].holdout_mse, by_m["direct_deep_mlp"].holdout_mse)
+        self.assertGreater(by_m["cot_scheduled"].gain_vs_direct_pct, 50.0)
+        self.assertGreater(by_m["cot_verified_fallback"].backtrack_rate_pct, 10.0)
+        self.assertAlmostEqual(
+            by_m["cot_verified_fallback"].holdout_mse,
+            by_m["cot_scheduled"].holdout_mse,
+            places=5,
+        )
+
+    def test_17_self_refine_cot_improves_over_draft_and_direct(self) -> None:
+        report = run_self_refine_cot_ablation(
+            seed=202603,
+            train_count=180 if not HAS_NUMPY else 360,
+            holdout_count=250 if not HAS_NUMPY else 800,
+            epochs=45 if not HAS_NUMPY else 80,
+        )
+        by_m = {m.method: m for m in report.methods}
+        self.assertLess(by_m["cot_self_refine"].holdout_mse, by_m["step2_draft_only"].holdout_mse)
+        self.assertLess(by_m["cot_self_refine"].holdout_mse, by_m["direct_mlp"].holdout_mse)
+        self.assertGreater(len(report.sample_traces), 0)
+        self.assertEqual(len(report.sample_traces[0].steps), 3)
 
 
 if __name__ == "__main__":

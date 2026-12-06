@@ -1,15 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { CotReasoningView } from './components/CotReasoningView';
 import { DatasetsView } from './components/DatasetsView';
 import { ProvenanceView } from './components/ProvenanceView';
 import { TelemetryCharts } from './components/TelemetryCharts';
 import { TestSuiteView } from './components/TestSuiteView';
 import { TopologyGraph } from './components/TopologyGraph';
+import { runHierarchicalCotAblation, runSelfRefineCotAblation } from './mns/cot';
 import { TASK_METADATA } from './mns/datasets';
 import { BaselineTrainingSummary, CentralOrchestrator, DEFAULT_MNS_CONFIG } from './mns/orchestrator';
 import { runMnsAutomatedTestsAsync } from './mns/testSuite';
 import {
   CompositionReport,
   ConnectionEdge,
+  CotAblationReport,
   DynamicRouteDecision,
   ExpertSummary,
   JointInferenceReport,
@@ -20,7 +23,7 @@ import {
   TransferReport,
 } from './mns/types';
 
-type ActiveTab = 'experiment' | 'provenance' | 'datasets' | 'tests';
+type ActiveTab = 'experiment' | 'cot' | 'provenance' | 'datasets' | 'tests';
 
 interface SnapshotState {
   experts: ExpertSummary[];
@@ -71,8 +74,11 @@ export default function App() {
   const [testsRunning, setTestsRunning] = useState<boolean>(false);
   const [testProgress, setTestProgress] = useState<{ current: number; total: number }>({
     current: 0,
-    total: 14,
+    total: 17,
   });
+  const [cotRunning, setCotRunning] = useState<boolean>(false);
+  const [cotHierarchical, setCotHierarchical] = useState<CotAblationReport | null>(null);
+  const [cotSelfRefine, setCotSelfRefine] = useState<CotAblationReport | null>(null);
 
   const syncFromOrch = useCallback(() => {
     setState(readOrchestratorState(orchRef.current));
@@ -277,7 +283,7 @@ export default function App() {
   const handleRunTests = async () => {
     setTestsRunning(true);
     setTestResults([]);
-    setTestProgress({ current: 0, total: 11 });
+    setTestProgress({ current: 0, total: 17 });
     try {
       await runMnsAutomatedTestsAsync((result, current, total) => {
         setTestProgress({ current, total });
@@ -285,6 +291,20 @@ export default function App() {
       });
     } finally {
       setTestsRunning(false);
+    }
+  };
+
+  const handleRunCotAblation = async () => {
+    setCotRunning(true);
+    try {
+      await yieldFrame();
+      const hRep = runHierarchicalCotAblation({ seed: config.seed });
+      setCotHierarchical(hRep);
+      await yieldFrame();
+      const rRep = runSelfRefineCotAblation({ seed: config.seed });
+      setCotSelfRefine(rRep);
+    } finally {
+      setCotRunning(false);
     }
   };
 
@@ -319,6 +339,7 @@ export default function App() {
           {(
             [
               { id: 'experiment', label: '实验控制台' },
+              { id: 'cot', label: '思维链推理' },
               { id: 'provenance', label: '知识溯源' },
               { id: 'datasets', label: '训练数据' },
               { id: 'tests', label: '自动测试' },
@@ -862,6 +883,15 @@ export default function App() {
               )}
             </div>
           </div>
+        )}
+
+        {activeTab === 'cot' && (
+          <CotReasoningView
+            hierarchicalReport={cotHierarchical}
+            selfRefineReport={cotSelfRefine}
+            isRunning={cotRunning}
+            onRunAblation={() => void handleRunCotAblation()}
+          />
         )}
 
         {activeTab === 'provenance' && (

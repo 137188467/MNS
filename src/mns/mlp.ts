@@ -121,9 +121,10 @@ export class CpuMlp {
     this.resetOptimizerState();
   }
 
-  private forwardWithCache(input: [number, number]): { activations: number[][]; output: number } {
-    const activations: number[][] = [[input[0], input[1]]];
-    let current: number[] = [input[0], input[1]];
+  private forwardWithCache(input: readonly number[]): { activations: number[][]; output: number } {
+    const vec = Array.from(input);
+    const activations: number[][] = [vec];
+    let current: number[] = vec;
 
     const numLayers = this.weights.length;
     for (let l = 0; l < numLayers; l++) {
@@ -148,8 +149,8 @@ export class CpuMlp {
     return { activations, output: current[0] };
   }
 
-  public predict(input: [number, number]): number {
-    let current: number[] = [input[0], input[1]];
+  public predict(input: readonly number[]): number {
+    let current: number[] = Array.from(input);
     const numLayers = this.weights.length;
     for (let l = 0; l < numLayers; l++) {
       const w = this.weights[l];
@@ -170,7 +171,7 @@ export class CpuMlp {
     return current[0];
   }
 
-  public evaluateMse(samples: Sample[]): number {
+  public evaluateMse(samples: ReadonlyArray<{ x: readonly number[]; y: number }>): number {
     if (samples.length === 0) return 0;
     let totalSqErr = 0;
     for (let i = 0; i < samples.length; i++) {
@@ -181,7 +182,7 @@ export class CpuMlp {
     return totalSqErr / samples.length;
   }
 
-  public fit(samples: Sample[], options: TrainOptions): EpochMetric[] {
+  public fit(samples: ReadonlyArray<{ x: readonly number[]; y: number }>, options: TrainOptions): EpochMetric[] {
     if (samples.length === 0) return [];
     const epochs = options.epochs;
     const batchSize = Math.min(options.batchSize ?? 64, samples.length);

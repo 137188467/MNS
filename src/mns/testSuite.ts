@@ -1,5 +1,10 @@
 import { computePacketChecksum } from './crypto';
 import {
+  ChainExecutor,
+  runHierarchicalCotAblation,
+  runSelfRefineCotAblation,
+} from './cot';
+import {
   buildCompositeBenchmark,
   buildDatasetBundle,
   buildOverlappingCompositeBenchmark,
@@ -12,7 +17,7 @@ import {
   defaultOutputContract,
 } from './inference';
 import { CentralOrchestrator } from './orchestrator';
-import { KnowledgePacket, TestCaseResult } from './types';
+import { KnowledgePacket, StepContract, TestCaseResult } from './types';
 
 function measureTest(
   id: string,
@@ -743,6 +748,144 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
               detail: soft.regimeMetrics
                 .map((r) => `${r.regimeLabel}:${r.mse.toFixed(4)}`)
                 .join(' | '),
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_cot_step_verification_and_backtracking',
+      name: '结构化思维链步级契约校验、草稿残差叠加与越界自动回溯',
+      run: () =>
+        measureTest(
+          'test_cot_step_verification_and_backtracking',
+          '结构化思维链步级契约校验、草稿残差叠加与越界自动回溯',
+          'CoT 推理链',
+          () => {
+            const c1: StepContract = {
+              stepId: 'step_1',
+              description: 'produce s1',
+              inputKeys: ['x1', 'x2'],
+              outputKey: 's1',
+              valueRange: [-2.0, 2.0],
+            };
+            const c2: StepContract = {
+              stepId: 'step_2',
+              description: 'residual add',
+              inputKeys: ['x1', 's1'],
+              outputKey: 'y',
+              valueRange: [-4.0, 4.0],
+              combineWithKey: 's1',
+            };
+            const executor = new ChainExecutor('unit_test_chain', [
+              {
+                contract: c1,
+                candidates: [
+                  {
+                    candidateId: 'bad_primary',
+                    predictor: (v) => (v[0] > 0 ? 9.9 : v[0] * v[1]),
+                  },
+                  { candidateId: 'safe_fallback', predictor: (v) => v[0] * v[1] },
+                ],
+              },
+              {
+                contract: c2,
+                candidates: [{ candidateId: 'delta_expert', predictor: (v) => 0.5 * v[0] }],
+              },
+            ]);
+
+            const tOk = executor.run({ x1: -0.5, x2: 0.4 });
+            const tBt = executor.run({ x1: 0.6, x2: 0.5 });
+
+            const passed =
+              tOk.allStepsVerified &&
+              tOk.backtrackCount === 0 &&
+              tOk.totalExpertCalls === 2 &&
+              Math.abs(tOk.finalOutput - (-0.2 - 0.25)) < 1e-6 &&
+              tBt.allStepsVerified &&
+              tBt.backtrackCount === 1 &&
+              tBt.totalExpertCalls === 3 &&
+              tBt.steps[0].backtracked &&
+              tBt.steps[0].expertId === 'safe_fallback' &&
+              Math.abs(tBt.finalOutput - (0.3 + 0.3)) < 1e-6;
+
+            return {
+              passed,
+              expected: '正常输入无回溯(2调用)；越界主候选被拦截并自动回溯至备选专家(3调用)',
+              actual: `okCalls=${tOk.totalExpertCalls}(bt=${tOk.backtrackCount}), btCalls=${tBt.totalExpertCalls}(bt=${tBt.backtrackCount}, winner=${tBt.steps[0].expertId})`,
+              detail: tBt.steps[0].fallbackReason ?? '无',
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_hierarchical_cot_beats_direct',
+      name: '分层 3 步复合思维链（Scheduled Sampling + 回溯）显著优于单步 Direct 基线',
+      run: () =>
+        measureTest(
+          'test_hierarchical_cot_beats_direct',
+          '分层 3 步复合思维链（Scheduled Sampling + 回溯）显著优于单步 Direct 基线',
+          'CoT 消融基准',
+          () => {
+            const rep = runHierarchicalCotAblation({
+              seed: 202603,
+              e2eTrainCount: 200,
+              holdoutCount: 500,
+              specialistTrainCount: 600,
+              epochs: 70,
+            });
+            const byM = new Map(rep.methods.map((m) => [m.method, m]));
+            const direct = byM.get('direct_mlp')!;
+            const deep = byM.get('direct_deep_mlp')!;
+            const sched = byM.get('cot_scheduled')!;
+            const fb = byM.get('cot_verified_fallback')!;
+
+            const passed =
+              sched.holdoutMse < direct.holdoutMse &&
+              sched.holdoutMse < deep.holdoutMse &&
+              sched.gainVsDirectPct > 50 &&
+              fb.backtrackRatePct > 10 &&
+              Math.abs(fb.holdoutMse - sched.holdoutMse) < 1e-5;
+
+            return {
+              passed,
+              expected: 'cot_scheduled 显著优于 direct_mlp 与 direct_deep_mlp (>50%改善)，且越界回溯后精度完全恢复',
+              actual: `direct=${direct.holdoutMse.toFixed(5)}, deep=${deep.holdoutMse.toFixed(5)}, cot_scheduled=${sched.holdoutMse.toFixed(5)}(+${sched.gainVsDirectPct.toFixed(2)}%), btRate=${fb.backtrackRatePct.toFixed(1)}%`,
+              detail: `参数量：direct_deep=${deep.parameterCount} vs CoT总计=${sched.parameterCount}`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_self_refine_cot_improves_draft_and_direct',
+      name: '同数据 3 步迭代残差精修链（Self-Refinement CoT）优于初稿与 Direct 基线',
+      run: () =>
+        measureTest(
+          'test_self_refine_cot_improves_draft_and_direct',
+          '同数据 3 步迭代残差精修链（Self-Refinement CoT）优于初稿与 Direct 基线',
+          'CoT 消融基准',
+          () => {
+            const rep = runSelfRefineCotAblation({
+              seed: 202603,
+              trainCount: 360,
+              holdoutCount: 500,
+              epochs: 70,
+            });
+            const byM = new Map(rep.methods.map((m) => [m.method, m]));
+            const direct = byM.get('direct_mlp')!;
+            const draft = byM.get('step2_draft_only')!;
+            const refine = byM.get('cot_self_refine')!;
+
+            const passed =
+              refine.holdoutMse < draft.holdoutMse &&
+              refine.holdoutMse < direct.holdoutMse &&
+              rep.sampleTraces.length > 0 &&
+              rep.sampleTraces[0].steps.length === 3;
+
+            return {
+              passed,
+              expected: 'cot_self_refine 留出集 MSE 同时低于 step2_draft_only 与 direct_mlp',
+              actual: `direct=${direct.holdoutMse.toFixed(5)} -> draft=${draft.holdoutMse.toFixed(5)} -> self_refine=${refine.holdoutMse.toFixed(5)} (+${refine.gainVsDirectPct.toFixed(2)}%)`,
+              detail: `3 步显式轨迹：s1 -> y0 -> y0 + Δy（同 360 条样本，零外部数据）`,
             };
           }
         ),

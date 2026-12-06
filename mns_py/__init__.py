@@ -1,6 +1,8 @@
 from .types import (
     ConnectionEdge,
     ContractValidationResult,
+    CotAblationReport,
+    CotMethodResult,
     DatasetBundle,
     ExpertOutputContract,
     InferencePrediction,
@@ -11,11 +13,21 @@ from .types import (
     ModelSnapshot,
     PacketValidationResult,
     ProvenanceEntry,
+    ReasoningStep,
+    ReasoningTrace,
     Sample,
+    StepContract,
     StrategyEvaluation,
     StrategyRegimeMetric,
     TransferReport,
     ValidationCheck,
+)
+from .cot import (
+    ChainExecutor,
+    ChainStepNode,
+    StepCandidate,
+    run_hierarchical_cot_ablation,
+    run_self_refine_cot_ablation,
 )
 from .expert import ExpertNetwork
 from .inference import (
@@ -28,8 +40,12 @@ from .orchestrator import CentralOrchestrator, DEFAULT_MNS_CONFIG
 
 __all__ = [
     "ALL_INFERENCE_STRATEGIES",
+    "ChainExecutor",
+    "ChainStepNode",
     "ConnectionEdge",
     "ContractValidationResult",
+    "CotAblationReport",
+    "CotMethodResult",
     "DatasetBundle",
     "ExpertOutputContract",
     "InferencePrediction",
@@ -41,7 +57,11 @@ __all__ = [
     "MultiExpertInferenceEngine",
     "PacketValidationResult",
     "ProvenanceEntry",
+    "ReasoningStep",
+    "ReasoningTrace",
     "Sample",
+    "StepCandidate",
+    "StepContract",
     "StrategyEvaluation",
     "StrategyRegimeMetric",
     "TransferReport",
@@ -51,4 +71,6 @@ __all__ = [
     "DEFAULT_MNS_CONFIG",
     "count_coordinate_overlap",
     "default_output_contract",
+    "run_hierarchical_cot_ablation",
+    "run_self_refine_cot_ablation",
 ]

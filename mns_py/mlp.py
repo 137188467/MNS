@@ -72,8 +72,8 @@ class CpuMlp:
         self.biases = [list(layer) for layer in biases]
         self._reset_adam()
 
-    def predict(self, x: Tuple[float, float]) -> float:
-        cur: List[float] = [float(x[0]), float(x[1])]
+    def predict(self, x: Sequence[float]) -> float:
+        cur: List[float] = [float(v) for v in x]
         num_layers = len(self.weights)
         for l in range(num_layers):
             w_layer = self.weights[l]
@@ -88,7 +88,7 @@ class CpuMlp:
             cur = nxt
         return cur[0]
 
-    def predict_batch(self, inputs: Sequence[Tuple[float, float]]) -> List[float]:
+    def predict_batch(self, inputs: Sequence[Sequence[float]]) -> List[float]:
         if HAS_NUMPY and len(inputs) > 0:
             x_arr = np.asarray(inputs, dtype=np.float64)
             cur = x_arr
@@ -286,7 +286,7 @@ class CpuMlp:
 
                 for idx in indices[start:end]:
                     s = samples[idx]
-                    activations: List[List[float]] = [[s.x[0], s.x[1]]]
+                    activations: List[List[float]] = [[float(v) for v in s.x]]
                     cur = activations[0]
 
                     for l in range(num_layers):

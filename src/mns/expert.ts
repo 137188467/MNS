@@ -98,11 +98,11 @@ export class ExpertNetwork {
   }
 
   public trainLocal(
-    samples: Sample[],
+    samples: ReadonlyArray<{ x: readonly number[]; y: number }>,
     epochs: number,
     learningRate = 0.014,
     seed = 1001,
-    holdoutForCurve?: Sample[],
+    holdoutForCurve?: ReadonlyArray<{ x: readonly number[]; y: number }>,
     lrDecay: 'cosine' | 'constant' = 'cosine'
   ): EpochMetric[] {
     return this.mlp.fit(samples, {
@@ -122,11 +122,11 @@ export class ExpertNetwork {
     });
   }
 
-  public predict(input: [number, number]): number {
+  public predict(input: readonly number[]): number {
     return this.mlp.predict(input);
   }
 
-  public evaluateMse(samples: Sample[]): number {
+  public evaluateMse(samples: ReadonlyArray<{ x: readonly number[]; y: number }>): number {
     return this.mlp.evaluateMse(samples);
   }
 

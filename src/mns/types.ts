@@ -284,6 +284,73 @@ export interface JointInferenceReport {
   expertIds: string[];
 }
 
+export interface VectorSample {
+  x: number[];
+  y: number;
+}
+
+export interface StepContract {
+  stepId: string;
+  description: string;
+  inputKeys: string[];
+  outputKey: string;
+  valueRange: [number, number];
+  combineWithKey?: string | null;
+}
+
+export interface ReasoningStep {
+  stepIndex: number;
+  stepId: string;
+  description: string;
+  inputKeys: string[];
+  inputValues: number[];
+  outputKey: string;
+  rawOutput: number;
+  finalValue: number;
+  expertId: string;
+  expertCalls: number;
+  verified: boolean;
+  backtracked: boolean;
+  fallbackReason: string | null;
+  latencyUs: number;
+}
+
+export interface ReasoningTrace {
+  chainId: string;
+  initialInputs: Record<string, number>;
+  steps: ReasoningStep[];
+  scratchpad: Record<string, number>;
+  finalOutput: number;
+  totalExpertCalls: number;
+  backtrackCount: number;
+  allStepsVerified: boolean;
+  totalLatencyUs: number;
+}
+
+export interface CotMethodResult {
+  method: string;
+  holdoutMse: number;
+  rmse: number;
+  mae: number;
+  gainVsDirectPct: number;
+  avgExpertCalls: number;
+  avgSteps: number;
+  backtrackRatePct: number;
+  latencyMs: number;
+  usPerSample: number;
+  parameterCount: number;
+}
+
+export interface CotAblationReport {
+  timestamp: string;
+  benchmarkName: string;
+  seed: number;
+  trainSamples: number;
+  holdoutSamples: number;
+  methods: CotMethodResult[];
+  sampleTraces: ReasoningTrace[];
+}
+
 export interface TestCaseResult {
   id: string;
   name: string;

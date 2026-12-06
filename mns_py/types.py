@@ -18,7 +18,7 @@ InferenceStrategy = Literal[
 
 @dataclass
 class Sample:
-    x: Tuple[float, float]
+    x: Tuple[float, ...]
     y: float
 
 
@@ -246,6 +246,73 @@ class JointInferenceReport:
     selected_fixed_temperature: float
     strategies: List[StrategyEvaluation]
     expert_ids: List[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class StepContract:
+    step_id: str
+    description: str
+    input_keys: Tuple[str, ...]
+    output_key: str
+    value_range: Tuple[float, float] = (-3.0, 3.0)
+    combine_with_key: Optional[str] = None
+
+
+@dataclass
+class ReasoningStep:
+    step_index: int
+    step_id: str
+    description: str
+    input_keys: List[str]
+    input_values: List[float]
+    output_key: str
+    raw_output: float
+    final_value: float
+    expert_id: str
+    expert_calls: int
+    verified: bool
+    backtracked: bool
+    fallback_reason: Optional[str]
+    latency_us: float
+
+
+@dataclass
+class ReasoningTrace:
+    chain_id: str
+    initial_inputs: Dict[str, float]
+    steps: List[ReasoningStep]
+    scratchpad: Dict[str, float]
+    final_output: float
+    total_expert_calls: int
+    backtrack_count: int
+    all_steps_verified: bool
+    total_latency_us: float
+
+
+@dataclass
+class CotMethodResult:
+    method: str
+    holdout_mse: float
+    rmse: float
+    mae: float
+    gain_vs_direct_pct: float
+    avg_expert_calls: float
+    avg_steps: float
+    backtrack_rate_pct: float
+    latency_ms: float
+    us_per_sample: float
+    parameter_count: int
+
+
+@dataclass
+class CotAblationReport:
+    timestamp: str
+    benchmark_name: str
+    seed: int
+    train_samples: int
+    holdout_samples: int
+    methods: List[CotMethodResult]
+    sample_traces: List[ReasoningTrace] = field(default_factory=list)
 
 
 @dataclass

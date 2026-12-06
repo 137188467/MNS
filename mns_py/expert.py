@@ -102,7 +102,7 @@ class ExpertNetwork:
             lr_decay=lr_decay,
         )
 
-    def predict(self, x: Tuple[float, float]) -> float:
+    def predict(self, x: Sequence[float]) -> float:
         return self._mlp.predict(x)
 
     def evaluate_mse(self, samples: Sequence[Sample]) -> float:
