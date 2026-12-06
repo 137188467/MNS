@@ -12,15 +12,24 @@ from .datasets import (
     build_composite_benchmark,
     build_dataset_bundle,
     build_noisy_candidate_samples,
+    build_overlapping_composite_benchmark,
     build_poisoned_packet,
 )
 from .expert import ExpertNetwork
+from .inference import (
+    ALL_INFERENCE_STRATEGIES,
+    MultiExpertInferenceEngine,
+    default_output_contract,
+)
 from .types import (
     CandidateRouteScore,
     CompositionReport,
     ConnectionEdge,
     DynamicRouteDecision,
     ExpertContribution,
+    InferencePrediction,
+    InferenceStrategy,
+    JointInferenceReport,
     KnowledgePacket,
     MnsConfig,
     RegimeBreakdown,
@@ -48,6 +57,8 @@ class CentralOrchestrator:
         self._reports: List[TransferReport] = []
         self._route_decisions: List[DynamicRouteDecision] = []
         self._last_composition: Optional[CompositionReport] = None
+        self._inference_engine: Optional[MultiExpertInferenceEngine] = None
+        self._last_joint_inference: Optional[JointInferenceReport] = None
         self.baseline_trained = False
         self.baseline_summary: Optional[Dict[str, object]] = None
         self._initialize_network()
@@ -59,6 +70,8 @@ class CentralOrchestrator:
         self._reports.clear()
         self._route_decisions.clear()
         self._last_composition = None
+        self._inference_engine = None
+        self._last_joint_inference = None
         self.baseline_trained = False
         self.baseline_summary = None
 
@@ -132,6 +145,12 @@ class CentralOrchestrator:
 
     def get_last_composition_report(self) -> Optional[CompositionReport]:
         return self._last_composition
+
+    def get_last_joint_inference_report(self) -> Optional[JointInferenceReport]:
+        return self._last_joint_inference
+
+    def get_inference_engine(self) -> Optional[MultiExpertInferenceEngine]:
+        return self._inference_engine
 
     def _old_holdout_for(self, expert_id: str) -> Optional[List[Sample]]:
         if expert_id == "network_B":
@@ -511,6 +530,88 @@ class CentralOrchestrator:
         self._last_composition = report
         return report
 
+    def build_inference_engine(
+        self,
+        calibration_samples: Optional[Sequence[Sample]] = None,
+        *,
+        num_clusters: int = 3,
+        expert_ids: Optional[Sequence[str]] = None,
+    ) -> MultiExpertInferenceEngine:
+        if not self.baseline_trained:
+            self.train_baselines()
+
+        selected_ids = (
+            list(expert_ids)
+            if expert_ids is not None
+            else [
+                eid
+                for eid in ("network_A", "network_B", "network_C")
+                if eid in self._experts
+            ]
+        )
+        experts = [self.get_expert(eid) for eid in selected_ids]
+        contract = default_output_contract(self.config.task_label)
+        engine = MultiExpertInferenceEngine(
+            experts,
+            contract,
+            num_clusters=num_clusters,
+            seed=self.config.seed,
+        )
+        cal_data = (
+            list(calibration_samples)
+            if calibration_samples is not None
+            else build_composite_benchmark(
+                self.config.task_label, self.config.seed
+            ).calibration
+        )
+        engine.calibrate(cal_data)
+        self._inference_engine = engine
+        return engine
+
+    def predict_joint(
+        self,
+        x: Tuple[float, float],
+        strategy: InferenceStrategy = "soft_gating",
+    ) -> InferencePrediction:
+        if self._inference_engine is None or not self._inference_engine.is_calibrated:
+            self.build_inference_engine()
+        assert self._inference_engine is not None
+        return self._inference_engine.predict(x, strategy=strategy)
+
+    def evaluate_joint_inference(
+        self,
+        *,
+        benchmark_mode: str = "disjoint_3regime",
+        num_clusters: Optional[int] = None,
+        strategies: Sequence[InferenceStrategy] = ALL_INFERENCE_STRATEGIES,
+    ) -> JointInferenceReport:
+        if not self.baseline_trained:
+            self.train_baselines()
+
+        if benchmark_mode == "boundary_blend":
+            benchmark = build_overlapping_composite_benchmark(
+                self.config.task_label, self.config.seed
+            )
+            k = num_clusters if num_clusters is not None else 5
+        else:
+            benchmark = build_composite_benchmark(
+                self.config.task_label, self.config.seed
+            )
+            k = num_clusters if num_clusters is not None else 3
+
+        engine = self.build_inference_engine(
+            benchmark.calibration,
+            num_clusters=k,
+        )
+        report = engine.evaluate_all_strategies(
+            benchmark.holdout,
+            benchmark.regimes,
+            benchmark_mode=benchmark_mode,
+            strategies=strategies,
+        )
+        self._last_joint_inference = report
+        return report
+
     def export_connections_json(self) -> str:
         return json.dumps([asdict(e) for e in self.get_connections()], indent=2, ensure_ascii=False)
 
@@ -555,5 +656,13 @@ class CentralOrchestrator:
                 encoding="utf-8",
             )
             result["composition"] = str(comp_path)
+
+        if self._last_joint_inference is not None:
+            joint_path = out / "joint_inference_report.json"
+            joint_path.write_text(
+                json.dumps(asdict(self._last_joint_inference), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            result["joint_inference"] = str(joint_path)
 
         return result

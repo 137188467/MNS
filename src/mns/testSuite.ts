@@ -1,5 +1,16 @@
 import { computePacketChecksum } from './crypto';
-import { buildDatasetBundle, buildPoisonedPacket } from './datasets';
+import {
+  buildCompositeBenchmark,
+  buildDatasetBundle,
+  buildOverlappingCompositeBenchmark,
+  buildPoisonedPacket,
+} from './datasets';
+import { ExpertNetwork } from './expert';
+import {
+  MultiExpertInferenceEngine,
+  countCoordinateOverlap,
+  defaultOutputContract,
+} from './inference';
 import { CentralOrchestrator } from './orchestrator';
 import { KnowledgePacket, TestCaseResult } from './types';
 
@@ -575,6 +586,162 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
               actual: `最佳单专家 ${comp.bestSingleExpertId} MSE=${comp.bestSingleMse.toFixed(5)} -> 组合 MSE=${comp.composedMse.toFixed(5)} (净收益 +${comp.collaborationGainPct.toFixed(2)}%)`,
               detail: comp.regimeBreakdown
                 .map((r) => `${r.regimeLabel}->${r.assignedExpertId}(w=${r.assignedWeight.toFixed(2)})`)
+                .join(' | '),
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_output_contract_verification',
+      name: '共享输出契约校验：合法专家放行、不匹配专家被拦截',
+      run: () =>
+        measureTest(
+          'test_output_contract_verification',
+          '共享输出契约校验：合法专家放行、不匹配专家被拦截',
+          'MNS 0.5 输出契约',
+          () => {
+            const orch = new CentralOrchestrator({ taskLabel: 'multiply', seed: 202603 });
+            const bm = buildCompositeBenchmark('multiply', 202603);
+            const contract = defaultOutputContract('multiply');
+            const validEngine = new MultiExpertInferenceEngine(
+              [
+                orch.getExpert('network_A'),
+                orch.getExpert('network_B'),
+                orch.getExpert('network_C'),
+              ],
+              contract,
+              { seed: 202603 }
+            );
+            const validRes = validEngine.verifyOutputContract(bm.calibration);
+
+            const badExpert = new ExpertNetwork({
+              expertId: 'network_bad_contract',
+              role: 'student_leaf',
+              primaryTask: 'sin_cos_wave',
+              oldTask: null,
+              layerSizes: [2, 16, 1],
+              seed: 999,
+            });
+            const badEngine = new MultiExpertInferenceEngine(
+              [orch.getExpert('network_A'), badExpert],
+              contract,
+              { seed: 202603 }
+            );
+            const badRes = badEngine.verifyOutputContract(bm.calibration);
+            let threw = false;
+            try {
+              badEngine.calibrate(bm.calibration);
+            } catch {
+              threw = true;
+            }
+
+            const passed = validRes.valid && !badRes.valid && threw;
+            return {
+              passed,
+              expected: '合法专家通过契约校验，任务/维度不匹配专家校准时抛出异常',
+              actual: `valid=${validRes.valid}, badValid=${badRes.valid}, calibrateThrew=${threw}`,
+              detail: badRes.issues.join('; '),
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_joint_inference_strategies_and_sparse_calls',
+      name: 'MNS 0.5 联合推理策略对照（固定/软门控/Top-1/Top-2）与稀疏调用验证',
+      run: () =>
+        measureTest(
+          'test_joint_inference_strategies_and_sparse_calls',
+          'MNS 0.5 联合推理策略对照（固定/软门控/Top-1/Top-2）与稀疏调用验证',
+          'MNS 0.5 联合推理',
+          () => {
+            const orch = new CentralOrchestrator({
+              taskLabel: 'multiply',
+              seed: 202603,
+              teacherEpochs: 70,
+              studentTransferEpochs: 55,
+            });
+            orch.trainBaselines();
+            orch.runMultiHopPropagation();
+
+            const bm = buildCompositeBenchmark('multiply', 202603);
+            const overlap = countCoordinateOverlap(bm.calibration, bm.holdout);
+            const report = orch.evaluateJointInference({ benchmarkMode: 'disjoint_3regime' });
+            const byStrat = new Map(report.strategies.map((s) => [s.strategy, s]));
+
+            const bestSingle = byStrat.get('best_single')!;
+            const fixed = byStrat.get('fixed_weight')!;
+            const soft = byStrat.get('soft_gating')!;
+            const top1 = byStrat.get('top1_gating')!;
+            const top2 = byStrat.get('top2_gating')!;
+
+            const callsOk =
+              Math.abs(bestSingle.avgExpertCalls - 1) < 1e-6 &&
+              Math.abs(fixed.avgExpertCalls - 3) < 1e-6 &&
+              Math.abs(soft.avgExpertCalls - 3) < 1e-6 &&
+              Math.abs(top1.avgExpertCalls - 1) < 1e-6 &&
+              Math.abs(top2.avgExpertCalls - 2) < 1e-6;
+
+            const gainOk =
+              soft.gainVsBestSinglePct > 85 &&
+              top1.gainVsBestSinglePct > 85 &&
+              top2.gainVsBestSinglePct > 85 &&
+              soft.holdoutMse < 0.01 &&
+              top1.holdoutMse < 0.01;
+
+            const predTop1 = orch.predictJoint([0.5, -0.5], 'top1_gating');
+            const predTop2 = orch.predictJoint([0.5, -0.5], 'top2_gating');
+            const apiOk =
+              predTop1.expertCalls === 1 &&
+              predTop2.expertCalls === 2 &&
+              Math.abs(predTop2.weights.reduce((a, b) => a + b, 0) - 1) < 1e-6;
+
+            const passed = overlap === 0 && callsOk && gainOk && apiOk;
+            return {
+              passed,
+              expected: '校准/留出零重叠，Top-1/Top-2 调用次数为 1/2，三种输入条件门控净收益 > 85%',
+              actual: `soft=${soft.holdoutMse.toFixed(5)}(+${soft.gainVsBestSinglePct.toFixed(2)}%, 3 calls), top1=${top1.holdoutMse.toFixed(5)}(+${top1.gainVsBestSinglePct.toFixed(2)}%, 1 call), top2=${top2.holdoutMse.toFixed(5)}(+${top2.gainVsBestSinglePct.toFixed(2)}%, 2 calls)`,
+              detail: `自动校准温度 T_soft=${report.selectedSoftTemperature}, overlap=${overlap}`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_boundary_blend_joint_inference',
+      name: '边界过渡混合域基准下输入条件门控稳定优于最佳单专家',
+      run: () =>
+        measureTest(
+          'test_boundary_blend_joint_inference',
+          '边界过渡混合域基准下输入条件门控稳定优于最佳单专家',
+          'MNS 0.5 边界泛化',
+          () => {
+            const orch = new CentralOrchestrator({
+              taskLabel: 'multiply',
+              seed: 202603,
+              teacherEpochs: 70,
+              studentTransferEpochs: 55,
+            });
+            orch.trainBaselines();
+            orch.runMultiHopPropagation();
+
+            const bm = buildOverlappingCompositeBenchmark('multiply', 202603);
+            const overlap = countCoordinateOverlap(bm.calibration, bm.holdout);
+            const report = orch.evaluateJointInference({ benchmarkMode: 'boundary_blend' });
+            const byStrat = new Map(report.strategies.map((s) => [s.strategy, s]));
+            const soft = byStrat.get('soft_gating')!;
+            const top2 = byStrat.get('top2_gating')!;
+
+            const passed =
+              overlap === 0 &&
+              soft.regimeMetrics.length === 4 &&
+              soft.gainVsBestSinglePct > 70 &&
+              top2.gainVsBestSinglePct > 70;
+
+            return {
+              passed,
+              expected: '4 个子域（含边界过渡混合域）下 soft_gating 与 top2_gating 净收益均 > 70%',
+              actual: `soft=${soft.holdoutMse.toFixed(5)}(+${soft.gainVsBestSinglePct.toFixed(2)}%), top2=${top2.holdoutMse.toFixed(5)}(+${top2.gainVsBestSinglePct.toFixed(2)}%)`,
+              detail: soft.regimeMetrics
+                .map((r) => `${r.regimeLabel}:${r.mse.toFixed(4)}`)
                 .join(' | '),
             };
           }

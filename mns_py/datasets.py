@@ -223,6 +223,62 @@ def build_composite_benchmark(
     )
 
 
+def _generate_boundary_blend_samples(
+    task_label: TaskId, count: int, seed: int
+) -> List[Sample]:
+    """
+    Generates smooth transition samples across the two domain boundaries
+    x1 in [-1.15, -0.85] (left affine <-> main task) and
+    x1 in [0.85, 1.15] (main task <-> right quadratic) so gating strategies
+    are tested on non-disjoint boundary regimes as well.
+    """
+    rng = random.Random(seed)
+    samples: List[Sample] = []
+    for i in range(count):
+        x2 = _sample_range(rng, -1.0, 1.0)
+        if i % 2 == 0:
+            x1 = _sample_range(rng, -1.15, -0.85)
+            # alpha goes 0 at x1=-1.15 (pure linear_affine) -> 1 at x1=-0.85 (pure main task)
+            alpha = (x1 - (-1.15)) / 0.30
+            y = (1.0 - alpha) * evaluate_old_task("linear_affine", (x1, x2)) + alpha * evaluate_target_task(
+                task_label, (x1, x2)
+            )
+        else:
+            x1 = _sample_range(rng, 0.85, 1.15)
+            # alpha goes 0 at x1=0.85 (pure main task) -> 1 at x1=1.15 (pure radial_norm)
+            alpha = (x1 - 0.85) / 0.30
+            y = (1.0 - alpha) * evaluate_target_task(task_label, (x1, x2)) + alpha * evaluate_old_task(
+                "radial_norm", (x1, x2)
+            )
+        samples.append(Sample(x=(x1, x2), y=y))
+    return samples
+
+
+def build_overlapping_composite_benchmark(
+    task_label: TaskId = "multiply", base_seed: int = 202603
+) -> CompositeBenchmark:
+    cal_shared = _generate_task_samples(task_label, 60, base_seed + 801, domain=(-0.85, 0.85))
+    cal_b_old = _generate_old_task_samples("linear_affine", 60, base_seed + 802)
+    cal_c_old = _generate_old_task_samples("radial_norm", 60, base_seed + 803)
+    cal_blend = _generate_boundary_blend_samples(task_label, 60, base_seed + 804)
+
+    hold_shared = _generate_task_samples(task_label, 250, base_seed + 901, domain=(-0.85, 0.85))
+    hold_b_old = _generate_old_task_samples("linear_affine", 250, base_seed + 902)
+    hold_c_old = _generate_old_task_samples("radial_norm", 250, base_seed + 903)
+    hold_blend = _generate_boundary_blend_samples(task_label, 250, base_seed + 904)
+
+    return CompositeBenchmark(
+        calibration=[*cal_shared, *cal_b_old, *cal_c_old, *cal_blend],
+        holdout=[*hold_shared, *hold_b_old, *hold_c_old, *hold_blend],
+        regimes=[
+            (f"主任务核心域 ({task_label})", hold_shared),
+            ("左区仿射域 (linear_affine)", hold_b_old),
+            ("右区二次域 (radial_norm)", hold_c_old),
+            ("边界过渡混合域 (boundary_blend)", hold_blend),
+        ],
+    )
+
+
 def build_noisy_candidate_samples(
     task_label: TaskId = "multiply", base_seed: int = 202603
 ) -> List[Sample]:

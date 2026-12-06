@@ -12,6 +12,7 @@ import {
   ConnectionEdge,
   DynamicRouteDecision,
   ExpertSummary,
+  JointInferenceReport,
   KnowledgePacket,
   MnsConfig,
   TaskId,
@@ -28,6 +29,7 @@ interface SnapshotState {
   reports: TransferReport[];
   routeDecisions: DynamicRouteDecision[];
   composition: CompositionReport | null;
+  jointInference: JointInferenceReport | null;
   baseline: BaselineTrainingSummary | null;
   baselineTrained: boolean;
 }
@@ -40,6 +42,7 @@ function readOrchestratorState(orch: CentralOrchestrator): SnapshotState {
     reports: orch.getReports(),
     routeDecisions: orch.getRouteDecisions(),
     composition: orch.getLastCompositionReport(),
+    jointInference: orch.getLastJointInferenceReport(),
     baseline: orch.getBaselineSummary(),
     baselineTrained: orch.isBaselineTrained(),
   };
@@ -68,7 +71,7 @@ export default function App() {
   const [testsRunning, setTestsRunning] = useState<boolean>(false);
   const [testProgress, setTestProgress] = useState<{ current: number; total: number }>({
     current: 0,
-    total: 11,
+    total: 14,
   });
 
   const syncFromOrch = useCallback(() => {
@@ -90,6 +93,7 @@ export default function App() {
       syncFromOrch();
       await yieldFrame();
       const comp = orchRef.current.evaluateCollaborationComposition();
+      orchRef.current.evaluateJointInference({ benchmarkMode: 'disjoint_3regime' });
       syncFromOrch();
 
       const bReport = hop1.report;
@@ -236,14 +240,16 @@ export default function App() {
 
   const handleEvaluateComposition = async () => {
     setIsBusy(true);
-    setBusyLabel('评估专家组合收益...');
+    setBusyLabel('评估专家组合与联合推理...');
     try {
       await yieldFrame();
       orchRef.current.updateRuntimeConfig(config);
       const comp = orchRef.current.evaluateCollaborationComposition();
+      const joint = orchRef.current.evaluateJointInference({ benchmarkMode: 'disjoint_3regime' });
+      const top1 = joint.strategies.find((s) => s.strategy === 'top1_gating');
       syncFromOrch();
       setLastActionNotice(
-        `多专家自动组合评估完成：最佳单专家 ${comp.bestSingleExpertId} (${comp.bestSingleMse.toFixed(5)}) -> 组合 (${comp.composedMse.toFixed(5)})，净协作收益 +${comp.collaborationGainPct.toFixed(2)}%`
+        `多专家联合推理评估完成：最佳单专家 ${comp.bestSingleExpertId} (${comp.bestSingleMse.toFixed(5)}) -> 组合 (${comp.composedMse.toFixed(5)})，Top-1 稀疏门控 MSE ${top1?.holdoutMse.toFixed(5) ?? '—'}（仅 1 次专家调用/样本）`
       );
     } finally {
       setIsBusy(false);
@@ -553,8 +559,8 @@ export default function App() {
                   onClick={() => void handleEvaluateComposition()}
                   className="w-full py-2 px-3 text-xs font-medium text-emerald-900 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition-colors text-left flex items-center justify-between"
                 >
-                  <span>5. 自动专家组合与协作收益评估</span>
-                  <span className="font-mono text-emerald-700">MNS 0.4</span>
+                  <span>5. 自动组合与联合推理策略对比</span>
+                  <span className="font-mono text-emerald-700">MNS 0.5</span>
                 </button>
                 <button
                   type="button"
@@ -716,6 +722,64 @@ export default function App() {
                             </td>
                             <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-900 font-semibold">
                               {reg.composedMse.toFixed(5)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* MNS 0.5 多专家联合推理策略对照面板 */}
+              {state.jointInference && (
+                <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">
+                        多专家联合推理策略对照（MNS 0.5 · 独立校准集 {state.jointInference.calibrationSamples} 条 / 留出集 {state.jointInference.holdoutSamples} 条）
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        共享输出契约 {state.jointInference.contract.contractId} · 自动校准温度 T_soft={state.jointInference.selectedSoftTemperature} · 对比误差、调用次数与延迟
+                      </p>
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-blue-700 font-semibold whitespace-nowrap">
+                      最优单专家 {state.jointInference.oracleBestSingleExpertId} ({state.jointInference.oracleBestSingleMse.toFixed(5)})
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-medium">
+                          <th className="py-2.5 px-4">推理策略</th>
+                          <th className="py-2.5 px-4 text-right">留出集 MSE</th>
+                          <th className="py-2.5 px-4 text-right">相对最佳单专家</th>
+                          <th className="py-2.5 px-4 text-right">平均专家调用</th>
+                          <th className="py-2.5 px-4 text-right">批延迟 (ms)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {state.jointInference.strategies.map((st) => (
+                          <tr key={st.strategy} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 font-mono font-medium text-slate-900">
+                              {st.strategy}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-900 font-semibold">
+                              {st.holdoutMse.toFixed(5)}
+                            </td>
+                            <td
+                              className={`py-2.5 px-4 text-right font-mono tabular-nums font-medium ${
+                                st.gainVsBestSinglePct > 0 ? 'text-emerald-700' : 'text-slate-600'
+                              }`}
+                            >
+                              {st.gainVsBestSinglePct >= 0 ? '+' : ''}
+                              {st.gainVsBestSinglePct.toFixed(2)}%
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                              {st.avgExpertCalls.toFixed(2)} / 样本
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                              {st.latencyMs.toFixed(2)} ms
                             </td>
                           </tr>
                         ))}

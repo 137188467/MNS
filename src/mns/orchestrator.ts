@@ -2,9 +2,15 @@ import {
   buildCompositeBenchmark,
   buildDatasetBundle,
   buildNoisyCandidateSamples,
+  buildOverlappingCompositeBenchmark,
   buildPoisonedPacket,
 } from './datasets';
 import { ExpertNetwork } from './expert';
+import {
+  ALL_INFERENCE_STRATEGIES,
+  MultiExpertInferenceEngine,
+  defaultOutputContract,
+} from './inference';
 import {
   CandidateRouteScore,
   CompositionReport,
@@ -14,6 +20,9 @@ import {
   EpochMetric,
   ExpertContribution,
   ExpertSummary,
+  InferencePrediction,
+  InferenceStrategy,
+  JointInferenceReport,
   KnowledgePacket,
   MnsConfig,
   RegimeBreakdown,
@@ -57,6 +66,8 @@ export class CentralOrchestrator {
   private reports: TransferReport[] = [];
   private routeDecisions: DynamicRouteDecision[] = [];
   private lastComposition: CompositionReport | null = null;
+  private inferenceEngine: MultiExpertInferenceEngine | null = null;
+  private lastJointInference: JointInferenceReport | null = null;
   private baselineTrained = false;
   private baselineSummary: BaselineTrainingSummary | null = null;
 
@@ -73,6 +84,8 @@ export class CentralOrchestrator {
     this.reports = [];
     this.routeDecisions = [];
     this.lastComposition = null;
+    this.inferenceEngine = null;
+    this.lastJointInference = null;
     this.baselineTrained = false;
     this.baselineSummary = null;
 
@@ -607,6 +620,75 @@ export class CentralOrchestrator {
 
   public getLastCompositionReport(): CompositionReport | null {
     return this.lastComposition;
+  }
+
+  public getLastJointInferenceReport(): JointInferenceReport | null {
+    return this.lastJointInference;
+  }
+
+  public getInferenceEngine(): MultiExpertInferenceEngine | null {
+    return this.inferenceEngine;
+  }
+
+  public buildInferenceEngine(
+    calibrationSamples?: Sample[],
+    options: { numClusters?: number; expertIds?: string[] } = {}
+  ): MultiExpertInferenceEngine {
+    if (!this.baselineTrained) {
+      this.trainBaselines();
+    }
+    const selectedIds =
+      options.expertIds ??
+      ['network_A', 'network_B', 'network_C'].filter((id) => this.experts.has(id));
+    const experts = selectedIds.map((id) => this.getExpert(id));
+    const contract = defaultOutputContract(this.config.taskLabel);
+    const engine = new MultiExpertInferenceEngine(experts, contract, {
+      numClusters: options.numClusters ?? 3,
+      seed: this.config.seed,
+    });
+    const calData =
+      calibrationSamples ??
+      buildCompositeBenchmark(this.config.taskLabel, this.config.seed).calibration;
+    engine.calibrate(calData);
+    this.inferenceEngine = engine;
+    return engine;
+  }
+
+  public predictJoint(
+    x: [number, number],
+    strategy: InferenceStrategy = 'soft_gating'
+  ): InferencePrediction {
+    if (!this.inferenceEngine || !this.inferenceEngine.isCalibrated()) {
+      this.buildInferenceEngine();
+    }
+    return this.inferenceEngine!.predict(x, strategy);
+  }
+
+  public evaluateJointInference(
+    options: {
+      benchmarkMode?: 'disjoint_3regime' | 'boundary_blend';
+      numClusters?: number;
+      strategies?: InferenceStrategy[];
+    } = {}
+  ): JointInferenceReport {
+    if (!this.baselineTrained) {
+      this.trainBaselines();
+    }
+    const mode = options.benchmarkMode ?? 'disjoint_3regime';
+    const benchmark =
+      mode === 'boundary_blend'
+        ? buildOverlappingCompositeBenchmark(this.config.taskLabel, this.config.seed)
+        : buildCompositeBenchmark(this.config.taskLabel, this.config.seed);
+    const k = options.numClusters ?? (mode === 'boundary_blend' ? 5 : 3);
+    const engine = this.buildInferenceEngine(benchmark.calibration, { numClusters: k });
+    const report = engine.evaluateAllStrategies(
+      benchmark.holdout,
+      benchmark.regimes,
+      mode,
+      options.strategies ?? ALL_INFERENCE_STRATEGIES
+    );
+    this.lastJointInference = report;
+    return report;
   }
 
   public getExpertSummaries(): ExpertSummary[] {

@@ -60,6 +60,14 @@ class ExpertNetwork:
         return self._mlp.parameter_count
 
     @property
+    def input_dim(self) -> int:
+        return self._mlp.layer_sizes[0]
+
+    @property
+    def output_dim(self) -> int:
+        return self._mlp.layer_sizes[-1]
+
+    @property
     def replay_buffer_size(self) -> int:
         return len(self._replay_buffer)
 

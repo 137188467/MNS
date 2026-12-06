@@ -7,6 +7,13 @@ TaskId = Literal["multiply", "quadratic_mix", "sin_cos_wave"]
 OldTaskId = Literal["linear_affine", "radial_norm"]
 TransferOutcome = Literal["ACCEPTED", "REJECTED_VALIDATION", "ROLLED_BACK"]
 LrDecayMode = Literal["cosine", "constant"]
+InferenceStrategy = Literal[
+    "best_single",
+    "fixed_weight",
+    "soft_gating",
+    "top1_gating",
+    "top2_gating",
+]
 
 
 @dataclass
@@ -168,6 +175,77 @@ class CompositionReport:
     positive_gain: bool
     contributions: List[ExpertContribution]
     regime_breakdown: List[RegimeBreakdown]
+
+
+@dataclass(frozen=True)
+class ExpertOutputContract:
+    contract_id: str
+    task_label: TaskId
+    input_dim: int = 2
+    output_dim: int = 1
+    target_range: Tuple[float, float] = (-2.5, 2.5)
+    max_abs_output: float = 10.0
+    scale_unit: str = "raw_scalar"
+
+
+@dataclass
+class ContractValidationResult:
+    valid: bool
+    checked_experts: List[str]
+    issues: List[str] = field(default_factory=list)
+
+
+@dataclass
+class InferencePrediction:
+    y_pred: float
+    strategy: InferenceStrategy
+    selected_experts: List[str]
+    weights: List[float]
+    expert_calls: int
+    cluster_index: Optional[int] = None
+
+
+@dataclass
+class StrategyRegimeMetric:
+    regime_label: str
+    mse: float
+    best_single_mse: float
+    dominant_expert_id: str
+    avg_expert_calls: float
+    sample_count: int
+
+
+@dataclass
+class StrategyEvaluation:
+    strategy: InferenceStrategy
+    holdout_mse: float
+    rmse: float
+    mae: float
+    gain_vs_best_single_pct: float
+    avg_expert_calls: float
+    total_expert_calls: int
+    latency_ms: float
+    us_per_sample: float
+    selected_temperature: Optional[float]
+    regime_metrics: List[StrategyRegimeMetric] = field(default_factory=list)
+
+
+@dataclass
+class JointInferenceReport:
+    timestamp: str
+    task_label: TaskId
+    seed: int
+    benchmark_mode: str
+    contract: ExpertOutputContract
+    calibration_samples: int
+    holdout_samples: int
+    calibrated_best_single_expert_id: str
+    oracle_best_single_expert_id: str
+    oracle_best_single_mse: float
+    selected_soft_temperature: float
+    selected_fixed_temperature: float
+    strategies: List[StrategyEvaluation]
+    expert_ids: List[str] = field(default_factory=list)
 
 
 @dataclass

@@ -69,6 +69,14 @@ export class ExpertNetwork {
     return this.modelVersion;
   }
 
+  public getInputDim(): number {
+    return this.mlp.layerSizes[0];
+  }
+
+  public getOutputDim(): number {
+    return this.mlp.layerSizes[this.mlp.layerSizes.length - 1];
+  }
+
   public getArchitecture(): string {
     return this.mlp.layerSizes.join('-');
   }

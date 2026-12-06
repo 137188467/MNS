@@ -2,7 +2,7 @@ import { runMnsAutomatedTests } from './testSuite';
 
 const results = runMnsAutomatedTests();
 
-console.log('\n=== MNS 0.4 Automated Test Suite ===\n');
+console.log('\n=== MNS 0.5 Automated Test Suite ===\n');
 let failedCount = 0;
 
 for (const test of results) {

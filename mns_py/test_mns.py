@@ -5,7 +5,18 @@ import math
 import unittest
 
 from mns_py.crypto import compute_packet_checksum
-from mns_py.datasets import build_dataset_bundle, build_poisoned_packet
+from mns_py.datasets import (
+    build_composite_benchmark,
+    build_dataset_bundle,
+    build_overlapping_composite_benchmark,
+    build_poisoned_packet,
+)
+from mns_py.expert import ExpertNetwork
+from mns_py.inference import (
+    MultiExpertInferenceEngine,
+    count_coordinate_overlap,
+    default_output_contract,
+)
 from mns_py.mlp import HAS_NUMPY
 from mns_py.orchestrator import CentralOrchestrator
 from mns_py.types import MnsConfig, Sample
@@ -321,6 +332,96 @@ class TestMns04Suite(unittest.TestCase):
         self.assertEqual(len(comp.regime_breakdown), 3)
         self.assertLess(comp.composed_mse, 0.025 if not HAS_NUMPY else 0.015)
         self.assertGreater(comp.collaboration_gain_pct, 70.0 if not HAS_NUMPY else 80.0)
+
+    def test_12_output_contract_verification_and_violation(self) -> None:
+        orch = self._make_orch()
+        bm = build_composite_benchmark("multiply", 202603)
+        contract = default_output_contract("multiply")
+
+        experts = [
+            orch.get_expert("network_A"),
+            orch.get_expert("network_B"),
+            orch.get_expert("network_C"),
+        ]
+        engine = MultiExpertInferenceEngine(experts, contract, seed=202603)
+        res = engine.verify_output_contract(bm.calibration)
+        self.assertTrue(res.valid)
+        self.assertEqual(res.issues, [])
+
+        mismatched_expert = ExpertNetwork(
+            expert_id="network_bad_contract",
+            role="student_leaf",
+            primary_task="sin_cos_wave",
+            layer_sizes=(2, 16, 1),
+            seed=999,
+        )
+        bad_engine = MultiExpertInferenceEngine(
+            [orch.get_expert("network_A"), mismatched_expert], contract, seed=202603
+        )
+        bad_res = bad_engine.verify_output_contract(bm.calibration)
+        self.assertFalse(bad_res.valid)
+        with self.assertRaises(ValueError):
+            bad_engine.calibrate(bm.calibration)
+
+    def test_13_joint_inference_strategies_and_sparse_calls(self) -> None:
+        orch = self._make_orch()
+        orch.train_baselines()
+        orch.run_multi_hop_propagation()
+
+        bm = build_composite_benchmark("multiply", 202603)
+        self.assertEqual(count_coordinate_overlap(bm.calibration, bm.holdout), 0)
+
+        report = orch.evaluate_joint_inference(benchmark_mode="disjoint_3regime")
+        by_strat = {s.strategy: s for s in report.strategies}
+
+        self.assertEqual(set(by_strat.keys()), {
+            "best_single",
+            "fixed_weight",
+            "soft_gating",
+            "top1_gating",
+            "top2_gating",
+        })
+        self.assertAlmostEqual(by_strat["best_single"].avg_expert_calls, 1.0, places=6)
+        self.assertAlmostEqual(by_strat["fixed_weight"].avg_expert_calls, 3.0, places=6)
+        self.assertAlmostEqual(by_strat["soft_gating"].avg_expert_calls, 3.0, places=6)
+        self.assertAlmostEqual(by_strat["top1_gating"].avg_expert_calls, 1.0, places=6)
+        self.assertAlmostEqual(by_strat["top2_gating"].avg_expert_calls, 2.0, places=6)
+
+        for strat in ("soft_gating", "top1_gating", "top2_gating"):
+            self.assertGreater(
+                by_strat[strat].gain_vs_best_single_pct, 75.0 if not HAS_NUMPY else 85.0
+            )
+            self.assertLess(
+                by_strat[strat].holdout_mse, 0.025 if not HAS_NUMPY else 0.010
+            )
+
+        # Single-sample and batch reusable inference API check
+        pred_top1 = orch.predict_joint((0.5, -0.5), strategy="top1_gating")
+        self.assertEqual(pred_top1.expert_calls, 1)
+        self.assertEqual(len(pred_top1.selected_experts), 1)
+        pred_top2 = orch.predict_joint((0.5, -0.5), strategy="top2_gating")
+        self.assertEqual(pred_top2.expert_calls, 2)
+        self.assertAlmostEqual(sum(pred_top2.weights), 1.0, places=6)
+
+    def test_14_boundary_blend_joint_inference(self) -> None:
+        orch = self._make_orch()
+        orch.train_baselines()
+        orch.run_multi_hop_propagation()
+
+        bm = build_overlapping_composite_benchmark("multiply", 202603)
+        self.assertEqual(count_coordinate_overlap(bm.calibration, bm.holdout), 0)
+
+        report = orch.evaluate_joint_inference(benchmark_mode="boundary_blend")
+        by_strat = {s.strategy: s for s in report.strategies}
+        self.assertEqual(len(by_strat["soft_gating"].regime_metrics), 4)
+        self.assertGreater(
+            by_strat["soft_gating"].gain_vs_best_single_pct,
+            60.0 if not HAS_NUMPY else 70.0,
+        )
+        self.assertGreater(
+            by_strat["top2_gating"].gain_vs_best_single_pct,
+            60.0 if not HAS_NUMPY else 70.0,
+        )
 
 
 if __name__ == "__main__":

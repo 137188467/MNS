@@ -212,6 +212,78 @@ export interface CompositionReport {
   regimeBreakdown: RegimeBreakdown[];
 }
 
+export type InferenceStrategy =
+  | 'best_single'
+  | 'fixed_weight'
+  | 'soft_gating'
+  | 'top1_gating'
+  | 'top2_gating';
+
+export interface ExpertOutputContract {
+  contractId: string;
+  taskLabel: TaskId;
+  inputDim: number;
+  outputDim: number;
+  targetRange: [number, number];
+  maxAbsOutput: number;
+  scaleUnit: string;
+}
+
+export interface ContractValidationResult {
+  valid: boolean;
+  checkedExperts: string[];
+  issues: string[];
+}
+
+export interface InferencePrediction {
+  yPred: number;
+  strategy: InferenceStrategy;
+  selectedExperts: string[];
+  weights: number[];
+  expertCalls: number;
+  clusterIndex: number | null;
+}
+
+export interface StrategyRegimeMetric {
+  regimeLabel: string;
+  mse: number;
+  bestSingleMse: number;
+  dominantExpertId: string;
+  avgExpertCalls: number;
+  sampleCount: number;
+}
+
+export interface StrategyEvaluation {
+  strategy: InferenceStrategy;
+  holdoutMse: number;
+  rmse: number;
+  mae: number;
+  gainVsBestSinglePct: number;
+  avgExpertCalls: number;
+  totalExpertCalls: number;
+  latencyMs: number;
+  usPerSample: number;
+  selectedTemperature: number | null;
+  regimeMetrics: StrategyRegimeMetric[];
+}
+
+export interface JointInferenceReport {
+  timestamp: string;
+  taskLabel: TaskId;
+  seed: number;
+  benchmarkMode: string;
+  contract: ExpertOutputContract;
+  calibrationSamples: number;
+  holdoutSamples: number;
+  calibratedBestSingleExpertId: string;
+  oracleBestSingleExpertId: string;
+  oracleBestSingleMse: number;
+  selectedSoftTemperature: number;
+  selectedFixedTemperature: number;
+  strategies: StrategyEvaluation[];
+  expertIds: string[];
+}
+
 export interface TestCaseResult {
   id: string;
   name: string;

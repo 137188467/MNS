@@ -19,7 +19,7 @@ def run_experiment(
     output_dir: str = "artifacts",
 ) -> CentralOrchestrator:
     print(
-        f"=== MNS 0.4 Python 训练与验证实验 (NumPy加速={'开启' if HAS_NUMPY else '纯Python后备'}, 学习率={lr_decay}) ==="
+        f"=== MNS 0.5 Python 训练与验证实验 (NumPy加速={'开启' if HAS_NUMPY else '纯Python后备'}, 学习率={lr_decay}) ==="
     )
     cfg = MnsConfig(
         task_label=task_label,
@@ -78,6 +78,20 @@ def run_experiment(
         print(
             f"           - {reg.regime_label}: 路由至 {reg.assigned_expert_id} (门控权重={reg.assigned_weight:.2f}) | "
             f"单专家最优={reg.best_single_mse:.5f} | 组合={reg.composed_mse:.5f}"
+        )
+
+    # MNS 0.5: 多专家联合推理策略对比 (best_single / fixed_weight / soft_gating / top1 / top2)
+    joint = orch.evaluate_joint_inference(benchmark_mode="disjoint_3regime")
+    print(
+        f"[联合推理 MNS 0.5] 校准集={joint.calibration_samples} | 留出集={joint.holdout_samples} | "
+        f"最优单专家={joint.oracle_best_single_expert_id} (MSE={joint.oracle_best_single_mse:.5f}) | "
+        f"自动校准温度 T_soft={joint.selected_soft_temperature}, T_fixed={joint.selected_fixed_temperature}"
+    )
+    for st in joint.strategies:
+        print(
+            f"           - {st.strategy:<12s}: MSE={st.holdout_mse:.6f} | "
+            f"相对最佳单专家={st.gain_vs_best_single_pct:+7.2f}% | "
+            f"专家调用={st.avg_expert_calls:.2f}/样本 | 延迟={st.latency_ms:.2f}ms ({st.us_per_sample:.1f}us/样本)"
         )
 
     # 投毒包自动回滚验证

@@ -321,6 +321,61 @@ export function buildCompositeBenchmark(taskLabel: TaskId = 'multiply', baseSeed
   };
 }
 
+function generateBoundaryBlendSamples(
+  taskLabel: TaskId,
+  count: number,
+  seed: number
+): Sample[] {
+  const rng = createSeededRng(seed);
+  const samples: Sample[] = [];
+  for (let i = 0; i < count; i++) {
+    const x2 = -1 + rng() * 2;
+    let x1: number;
+    let y: number;
+    if (i % 2 === 0) {
+      x1 = -1.15 + rng() * 0.3;
+      const alpha = (x1 - -1.15) / 0.3;
+      y =
+        (1 - alpha) * evaluateOldTask('linear_affine', [x1, x2]) +
+        alpha * evaluateTargetTask(taskLabel, [x1, x2]);
+    } else {
+      x1 = 0.85 + rng() * 0.3;
+      const alpha = (x1 - 0.85) / 0.3;
+      y =
+        (1 - alpha) * evaluateTargetTask(taskLabel, [x1, x2]) +
+        alpha * evaluateOldTask('radial_norm', [x1, x2]);
+    }
+    samples.push({ x: [x1, x2], y });
+  }
+  return samples;
+}
+
+export function buildOverlappingCompositeBenchmark(
+  taskLabel: TaskId = 'multiply',
+  baseSeed = 202603
+): CompositeBenchmark {
+  const calShared = generateTaskSamples(taskLabel, 60, baseSeed + 801, [-0.85, 0.85]);
+  const calBOld = generateOldTaskSamples('linear_affine', 60, baseSeed + 802);
+  const calCOld = generateOldTaskSamples('radial_norm', 60, baseSeed + 803);
+  const calBlend = generateBoundaryBlendSamples(taskLabel, 60, baseSeed + 804);
+
+  const holdShared = generateTaskSamples(taskLabel, 250, baseSeed + 901, [-0.85, 0.85]);
+  const holdBOld = generateOldTaskSamples('linear_affine', 250, baseSeed + 902);
+  const holdCOld = generateOldTaskSamples('radial_norm', 250, baseSeed + 903);
+  const holdBlend = generateBoundaryBlendSamples(taskLabel, 250, baseSeed + 904);
+
+  return {
+    calibration: [...calShared, ...calBOld, ...calCOld, ...calBlend],
+    holdout: [...holdShared, ...holdBOld, ...holdCOld, ...holdBlend],
+    regimes: [
+      { label: `主任务核心域 (${taskLabel})`, samples: holdShared },
+      { label: '左区仿射域 (linear_affine)', samples: holdBOld },
+      { label: '右区二次域 (radial_norm)', samples: holdCOld },
+      { label: '边界过渡混合域 (boundary_blend)', samples: holdBlend },
+    ],
+  };
+}
+
 /**
  * Generates noisy/inverted training data for candidate expert network_D
  * so dynamic routing can detect unreliable teachers and prune low-utility links.
