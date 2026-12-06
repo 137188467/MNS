@@ -81,7 +81,7 @@ export default function App() {
   const [testsRunning, setTestsRunning] = useState<boolean>(false);
   const [testProgress, setTestProgress] = useState<{ current: number; total: number }>({
     current: 0,
-    total: 19,
+    total: 22,
   });
   const [cotRunning, setCotRunning] = useState<boolean>(false);
   const [cotHierarchical, setCotHierarchical] = useState<CotAblationReport | null>(null);
@@ -292,7 +292,7 @@ export default function App() {
   const handleRunTests = async () => {
     setTestsRunning(true);
     setTestResults([]);
-    setTestProgress({ current: 0, total: 19 });
+    setTestProgress({ current: 0, total: 22 });
     try {
       await runMnsAutomatedTestsAsync((result, current, total) => {
         setTestProgress({ current, total });

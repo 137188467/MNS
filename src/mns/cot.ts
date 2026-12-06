@@ -1,4 +1,4 @@
-import { computePacketChecksum } from './crypto';
+import { computePacketChecksum, freezeKnowledgePacket } from './crypto';
 import { evaluateOldTask } from './datasets';
 import { ExpertNetwork } from './expert';
 import { MultiExpertInferenceEngine, countCoordinateOverlap } from './inference';
@@ -816,7 +816,7 @@ export function emitCotKnowledgePacket(params: {
     reasoningTraces: attachedTraces,
   });
 
-  return {
+  return freezeKnowledgePacket({
     packetId,
     sourceExpertId: params.sourceExpertId,
     targetExpertId: params.targetExpertId,
@@ -842,7 +842,7 @@ export function emitCotKnowledgePacket(params: {
     samples,
     checksum,
     reasoningTraces: attachedTraces,
-  };
+  });
 }
 
 function generateLegacyAffineSamples(count: number, seed: number): Sample[] {
@@ -1188,7 +1188,9 @@ export function runCotDistillationAblation(
     }
 
     stS1.trainLocal(s1Targets, epochs, 0.015, seed + 534, undefined, 'cosine');
-    stS2.trainLocal([...s2Targets, ...replaySubset], epochs, 0.012, seed + 544, undefined, 'cosine');
+    // Match transactional replica semantics (fresh Adam state) just like receiveAndLearn()
+    stS2.restoreSnapshot(snapS2);
+    stS2.trainLocal([...s2Targets, ...replaySubset], epochs, 0.014, seed + 544, undefined, 'cosine');
 
     const s3Teacher: Sample[] = traces.map((tr) => ({
       x: [tr.scratchpad.s1, tr.scratchpad.s2],

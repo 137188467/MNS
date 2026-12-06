@@ -92,6 +92,12 @@ export function sha256Hex(message: string): string {
     .join('');
 }
 
+function fmt8(value: number): string {
+  const v = Math.abs(value) < 0.5e-8 ? 0 : value;
+  const s = v.toFixed(8);
+  return s === '-0.00000000' ? '0.00000000' : s;
+}
+
 export function computePacketChecksum(payload: {
   packetId: string;
   sourceExpertId: string;
@@ -103,12 +109,12 @@ export function computePacketChecksum(payload: {
   createdAt: string;
   hopCount: number;
   maxHops: number;
-  visitedExperts: string[];
-  samples: Array<{ x: [number, number]; y: number }>;
-  reasoningTraces?: Array<{
+  visitedExperts: readonly string[];
+  samples: ReadonlyArray<{ x: readonly [number, number]; y: number }>;
+  reasoningTraces?: ReadonlyArray<{
     chainId: string;
     finalOutput: number;
-    steps: Array<{
+    steps: ReadonlyArray<{
       stepId: string;
       outputKey: string;
       finalValue: number;
@@ -127,25 +133,43 @@ export function computePacketChecksum(payload: {
     createdAt: payload.createdAt,
     hopCount: payload.hopCount,
     maxHops: payload.maxHops,
-    visitedExperts: payload.visitedExperts,
-    samples: payload.samples.map((s) => [
-      Number(s.x[0].toFixed(8)),
-      Number(s.x[1].toFixed(8)),
-      Number(s.y.toFixed(8)),
-    ]),
+    visitedExperts: [...payload.visitedExperts],
+    samples: payload.samples.map((s) => [fmt8(s.x[0]), fmt8(s.x[1]), fmt8(s.y)]),
   };
   if (payload.reasoningTraces !== undefined) {
     canonicalObj.reasoningTraces = payload.reasoningTraces.map((tr) => ({
       chainId: tr.chainId,
-      finalOutput: Number(tr.finalOutput.toFixed(8)),
+      finalOutput: fmt8(tr.finalOutput),
       steps: tr.steps.map((st) => [
         st.stepId,
         st.outputKey,
-        Number(st.finalValue.toFixed(8)),
+        fmt8(st.finalValue),
         Boolean(st.verified),
       ]),
     }));
   }
   const canonical = JSON.stringify(canonicalObj);
   return sha256Hex(canonical);
+}
+
+/**
+ * Recursively freezes a KnowledgePacket (and nested samples, provenance entries,
+ * and reasoning traces) so receivers/peers cannot mutate packets in-process.
+ */
+export function freezeKnowledgePacket<T extends object>(packet: T): Readonly<T> {
+  const seen = new Set<unknown>();
+  const deepFreeze = (obj: unknown): void => {
+    if (obj === null || typeof obj !== 'object' || seen.has(obj)) return;
+    seen.add(obj);
+    if (Array.isArray(obj)) {
+      for (const item of obj) deepFreeze(item);
+    } else {
+      for (const val of Object.values(obj as Record<string, unknown>)) {
+        deepFreeze(val);
+      }
+    }
+    Object.freeze(obj);
+  };
+  deepFreeze(packet);
+  return packet;
 }

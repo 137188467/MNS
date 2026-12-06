@@ -36,7 +36,10 @@ export function defaultOutputContract(taskLabel: TaskId): ExpertOutputContract {
   };
 }
 
-export function countCoordinateOverlap(samplesA: Sample[], samplesB: Sample[]): number {
+export function countCoordinateOverlap(
+  samplesA: readonly Sample[],
+  samplesB: readonly Sample[]
+): number {
   const keysA = new Set(samplesA.map((s) => `${s.x[0].toFixed(6)},${s.x[1].toFixed(6)}`));
   let overlap = 0;
   for (const s of samplesB) {

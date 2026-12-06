@@ -121,6 +121,12 @@ export class CpuMlp {
     this.resetOptimizerState();
   }
 
+  public clone(): CpuMlp {
+    const replica = new CpuMlp(this.layerSizes, 1);
+    replica.importParameters(this.exportParameters());
+    return replica;
+  }
+
   private forwardWithCache(input: readonly number[]): { activations: number[][]; output: number } {
     const vec = Array.from(input);
     const activations: number[][] = [vec];

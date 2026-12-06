@@ -178,11 +178,16 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
               maxHops: 3,
             });
 
+            type MutablePacket = {
+              -readonly [K in keyof KnowledgePacket]: K extends 'samples'
+                ? Array<{ x: [number, number]; y: number }>
+                : KnowledgePacket[K];
+            };
             const makeVariant = (
-              mutate: (p: KnowledgePacket) => void,
+              mutate: (p: MutablePacket) => void,
               recomputeHash = false
             ): KnowledgePacket => {
-              const clone: KnowledgePacket = JSON.parse(JSON.stringify(validBase));
+              const clone: MutablePacket = JSON.parse(JSON.stringify(validBase));
               mutate(clone);
               if (recomputeHash) {
                 clone.checksum = computePacketChecksum({
@@ -960,6 +965,205 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
               detail: rep.finalEdges
                 .map((e) => `${e.from}->${e.to}:${e.active ? `w=${e.weight.toFixed(3)}` : `剪枝(${e.weight.toFixed(3)})`}`)
                 .join(' | '),
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_knowledge_packet_immutability',
+      name: 'MNS 0.6 不可变知识包：顶层字段与嵌套样本均深度冻结禁止篡改',
+      run: () =>
+        measureTest(
+          'test_knowledge_packet_immutability',
+          'MNS 0.6 不可变知识包：顶层字段与嵌套样本均深度冻结禁止篡改',
+          'MNS 0.6 协作可靠性',
+          () => {
+            const orch = ensureBase();
+            const pkt = orch.getExpert('network_A').emitKnowledgePacket({
+              targetExpertId: 'network_B',
+              taskLabel: 'multiply',
+              queryInputs: orch.datasets.transferQueryAB.slice(0, 40),
+              maxHops: 3,
+            });
+            let fieldFrozen = false;
+            let sampleFrozen = false;
+            try {
+              (pkt as unknown as Record<string, unknown>).checksum = '0'.repeat(64);
+            } catch {
+              fieldFrozen = true;
+            }
+            try {
+              (pkt.samples as unknown as Array<unknown>)[0] = { x: [0, 0], y: 0 };
+            } catch {
+              sampleFrozen = true;
+            }
+            const passed =
+              Object.isFrozen(pkt) &&
+              Object.isFrozen(pkt.samples) &&
+              Object.isFrozen(pkt.samples[0]) &&
+              fieldFrozen &&
+              sampleFrozen;
+            return {
+              passed,
+              expected: 'KnowledgePacket 与嵌套 samples/provenance 深度冻结，写入抛出 TypeError',
+              actual: `isFrozen=${Object.isFrozen(pkt)}, fieldBlocked=${fieldFrozen}, sampleBlocked=${sampleFrozen}`,
+              detail: '通过 freezeKnowledgePacket 强制同进程内存只读隔离。',
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_transactional_abort_and_duplicate_idempotency',
+      name: 'MNS 0.6 事务式副本提交：中途异常自动中止无污染，重复包幂等拦截',
+      run: () =>
+        measureTest(
+          'test_transactional_abort_and_duplicate_idempotency',
+          'MNS 0.6 事务式副本提交：中途异常自动中止无污染，重复包幂等拦截',
+          'MNS 0.6 协作可靠性',
+          () => {
+            const orch = ensureBase();
+            const expertA = orch.getExpert('network_A');
+            const expertB = orch.getExpert('network_B');
+            const pkt = expertA.emitKnowledgePacket({
+              targetExpertId: 'network_B',
+              taskLabel: 'multiply',
+              queryInputs: orch.datasets.transferQueryAB,
+              maxHops: 3,
+            });
+
+            const verBefore = expertB.getModelVersion();
+            const probeBefore = expertB.predict([0.42, -0.57]);
+
+            const abortedRep = expertB.receiveAndLearn(pkt, {
+              newTaskHoldout: orch.datasets.independentHoldout,
+              oldTaskHoldout: orch.datasets.studentBOldHoldout,
+              epochs: 20,
+              replayEnabled: true,
+              replayRatio: 0.3,
+              maxForgettingRatio: 0.6,
+              forgettingAbsTolerance: 0.008,
+              minImprovementRatio: 0.1,
+              onEpochHook: (epoch) => {
+                if (epoch === 3) throw new Error('simulated mid-training crash');
+              },
+            });
+
+            const untouchedAfterCrash =
+              abortedRep.outcome === 'ROLLED_BACK' &&
+              expertB.getModelVersion() === verBefore &&
+              Math.abs(expertB.predict([0.42, -0.57]) - probeBefore) < 1e-12 &&
+              expertB.getTransactionStats().abortedExceptions === 1;
+
+            const okRep = expertB.receiveAndLearn(pkt, {
+              newTaskHoldout: orch.datasets.independentHoldout,
+              oldTaskHoldout: orch.datasets.studentBOldHoldout,
+              epochs: 55,
+              replayEnabled: true,
+              replayRatio: 0.3,
+              maxForgettingRatio: 0.6,
+              forgettingAbsTolerance: 0.008,
+              minImprovementRatio: 0.1,
+            });
+            const verCommitted = expertB.getModelVersion();
+            const probeCommitted = expertB.predict([0.42, -0.57]);
+
+            const dupRep = expertB.receiveAndLearn(pkt, {
+              newTaskHoldout: orch.datasets.independentHoldout,
+              oldTaskHoldout: orch.datasets.studentBOldHoldout,
+              epochs: 10,
+              replayEnabled: true,
+              replayRatio: 0.3,
+              maxForgettingRatio: 0.6,
+              forgettingAbsTolerance: 0.008,
+              minImprovementRatio: 0.1,
+            });
+
+            const passed =
+              untouchedAfterCrash &&
+              okRep.outcome === 'ACCEPTED' &&
+              dupRep.outcome === 'REJECTED_VALIDATION' &&
+              dupRep.validation.rejectionCode === 'DUPLICATE_PACKET' &&
+              expertB.getModelVersion() === verCommitted &&
+              Math.abs(expertB.predict([0.42, -0.57]) - probeCommitted) < 1e-12;
+
+            return {
+              passed,
+              expected: '异常中止后主模型零变化；重试提交 ACCEPTED；重复包返回 DUPLICATE_PACKET',
+              actual: `abort=${abortedRep.outcome}, retry=${okRep.outcome}, dup=${dupRep.validation.rejectionCode}`,
+              detail: `txStats=${JSON.stringify(expertB.getTransactionStats())}`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_reentrant_transaction_guard_and_live_isolation',
+      name: 'MNS 0.6 重入并发保护与训练期主模型预测隔离（不暴露半训练权重）',
+      run: () =>
+        measureTest(
+          'test_reentrant_transaction_guard_and_live_isolation',
+          'MNS 0.6 重入并发保护与训练期主模型预测隔离（不暴露半训练权重）',
+          'MNS 0.6 协作可靠性',
+          () => {
+            const orch = ensureBase();
+            const expertA = orch.getExpert('network_A');
+            const expertB = orch.getExpert('network_B');
+            const pkt = expertA.emitKnowledgePacket({
+              targetExpertId: 'network_B',
+              taskLabel: 'multiply',
+              queryInputs: orch.datasets.transferQueryAB,
+              maxHops: 3,
+            });
+
+            const probeX: [number, number] = [0.6, -0.5];
+            const preVal = expertB.predict(probeX);
+            let sawConsistentLiveDuringTrain = true;
+            let reentrantBlocked = false;
+
+            const rep = expertB.receiveAndLearn(pkt, {
+              newTaskHoldout: orch.datasets.independentHoldout,
+              oldTaskHoldout: orch.datasets.studentBOldHoldout,
+              epochs: 55,
+              replayEnabled: true,
+              replayRatio: 0.3,
+              maxForgettingRatio: 0.6,
+              forgettingAbsTolerance: 0.008,
+              minImprovementRatio: 0.1,
+              onEpochHook: (epoch) => {
+                // During staging training, live predict() must STILL return exact preVal!
+                if (Math.abs(expertB.predict(probeX) - preVal) >= 1e-12) {
+                  sawConsistentLiveDuringTrain = false;
+                }
+                if (epoch === 2) {
+                  try {
+                    expertB.receiveAndLearn(pkt, {
+                      newTaskHoldout: orch.datasets.independentHoldout,
+                      oldTaskHoldout: orch.datasets.studentBOldHoldout,
+                      epochs: 5,
+                      replayEnabled: true,
+                      replayRatio: 0.3,
+                      maxForgettingRatio: 0.6,
+                      forgettingAbsTolerance: 0.008,
+                      minImprovementRatio: 0.1,
+                    });
+                  } catch {
+                    reentrantBlocked = true;
+                  }
+                }
+              },
+            });
+
+            const postVal = expertB.predict(probeX);
+            const passed =
+              rep.outcome === 'ACCEPTED' &&
+              sawConsistentLiveDuringTrain &&
+              reentrantBlocked &&
+              Math.abs(postVal - preVal) > 1e-4;
+
+            return {
+              passed,
+              expected: '训练副本期间 live predict 保持 preVal 不变，重入事务被阻断，提交后原子切换为 postVal',
+              actual: `liveIsolated=${sawConsistentLiveDuringTrain}, reentrantBlocked=${reentrantBlocked}, pre=${preVal.toFixed(4)}->post=${postVal.toFixed(4)}`,
+              detail: '验证 Copy-on-Write 副本训练与原子提交隔离性。',
             };
           }
         ),

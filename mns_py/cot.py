@@ -1162,10 +1162,12 @@ def run_cot_distillation_ablation(
             seed=seed + 534,
             lr_decay="cosine",
         )
+        # Match transactional replica semantics (fresh Adam state) just like receive_and_learn()
+        st_s2.restore_snapshot(snap_s2)
         st_s2.train_local(
             [*s2_targets, *replay_subset],
             epochs=epochs,
-            learning_rate=0.012,
+            learning_rate=0.014,
             seed=seed + 544,
             lr_decay="cosine",
         )

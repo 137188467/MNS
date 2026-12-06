@@ -72,6 +72,13 @@ class CpuMlp:
         self.biases = [list(layer) for layer in biases]
         self._reset_adam()
 
+    def clone(self) -> "CpuMlp":
+        """Returns a fully isolated deep copy of this MLP for transactional staging training."""
+        replica = CpuMlp(layer_sizes=self.layer_sizes, seed=1)
+        weights, biases = self.export_parameters()
+        replica.import_parameters(weights, biases)
+        return replica
+
     def predict(self, x: Sequence[float]) -> float:
         cur: List[float] = [float(v) for v in x]
         num_layers = len(self.weights)

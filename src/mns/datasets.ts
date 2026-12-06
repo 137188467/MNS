@@ -8,7 +8,7 @@ import {
   TaskId,
   UnlabeledInput,
 } from './types';
-import { computePacketChecksum } from './crypto';
+import { computePacketChecksum, freezeKnowledgePacket } from './crypto';
 
 export const TASK_METADATA: Record<
   TaskId,
@@ -272,7 +272,7 @@ export function buildPoisonedPacket(
 
   const checksum = computePacketChecksum(payloadWithoutChecksum);
 
-  return {
+  return freezeKnowledgePacket({
     ...payloadWithoutChecksum,
     checksum,
     provenanceChain: [
@@ -286,7 +286,7 @@ export function buildPoisonedPacket(
         checksum,
       },
     ],
-  };
+  });
 }
 
 export interface CompositeBenchmark {

@@ -1,4 +1,4 @@
-import { computePacketChecksum } from './crypto';
+import { computePacketChecksum, freezeKnowledgePacket } from './crypto';
 import { CpuMlp, MlpParametersSnapshot, createSeededRng } from './mlp';
 import {
   EpochMetric,
@@ -8,8 +8,10 @@ import {
   OldTaskId,
   PacketValidationResult,
   ProvenanceEntry,
+  RejectionCode,
   Sample,
   TaskId,
+  TransactionStats,
   TransferReport,
   UnlabeledInput,
   ValidationCheck,
@@ -35,6 +37,7 @@ export interface ReceiveLearnOptions {
   minImprovementRatio: number;
   lrDecay?: 'cosine' | 'constant';
   seed?: number;
+  onEpochHook?: (epoch: number, trainLoss: number) => void;
 }
 
 export class ExpertNetwork {
@@ -53,6 +56,13 @@ export class ExpertNetwork {
   private replayBuffer: Sample[] = [];
   private acceptedPacketIds: string[] = [];
   private packetCounter = 0;
+  private txActive = false;
+  private txStats: TransactionStats = {
+    committed: 0,
+    rolledBack: 0,
+    rejected: 0,
+    abortedExceptions: 0,
+  };
 
   constructor(config: ExpertInitConfig) {
     this.expertId = config.expertId;
@@ -91,6 +101,10 @@ export class ExpertNetwork {
 
   public getAcceptedPacketIds(): string[] {
     return [...this.acceptedPacketIds];
+  }
+
+  public getTransactionStats(): TransactionStats {
+    return { ...this.txStats };
   }
 
   public loadOldTaskMemory(samples: Sample[]): void {
@@ -207,11 +221,11 @@ export class ExpertNetwork {
       ? [...parent.provenanceChain, newEntry]
       : [newEntry];
 
-    return {
+    return freezeKnowledgePacket({
       ...basePayload,
       checksum,
       provenanceChain,
-    };
+    });
   }
 
   /**
@@ -232,6 +246,7 @@ export class ExpertNetwork {
       detail: recipientOk
         ? `目标专家匹配 ${this.expertId}`
         : `预期收件人 ${this.expertId}，实际为 ${packet.targetExpertId}`,
+      code: recipientOk ? null : 'RECIPIENT_MISMATCH',
     });
 
     // 2. 知识类型与任务匹配校验
@@ -247,6 +262,7 @@ export class ExpertNetwork {
         typeOk && taskOk
           ? `${packet.knowledgeType} · 任务 ${packet.taskLabel}`
           : `非法类型 (${packet.knowledgeType}) 或任务 (${packet.taskLabel})`,
+      code: typeOk && taskOk ? null : 'INVALID_TYPE_OR_TASK',
     });
 
     // 3. 输入维度与样本数量校验
@@ -263,6 +279,7 @@ export class ExpertNetwork {
         countOk && dimOk
           ? `${packet.samples.length} 条有效二维样本`
           : `样本数量 (${packet.samples?.length ?? 0}) 或向量维度不合法`,
+      code: countOk && dimOk ? null : 'INVALID_STRUCTURE',
     });
 
     // 4. 数值有效性及范围校验
@@ -289,6 +306,7 @@ export class ExpertNetwork {
           : !finiteOk
             ? '包含 NaN 或 Infinity 非法数值'
             : '样本数值超出允许作用域边界',
+      code: finiteOk && rangeOk ? null : 'INVALID_NUMERIC_OR_RANGE',
     });
 
     // 5. 重复样本比例校验
@@ -306,6 +324,7 @@ export class ExpertNetwork {
       name: '样本重复率检查',
       passed: dupOk,
       detail: `重复率 ${(dupRatio * 100).toFixed(2)}%（阈值 ≤ 15.00%）`,
+      code: dupOk ? null : 'EXCESSIVE_DUPLICATES',
     });
 
     // 6. SHA-256 内容校验和完整性检查
@@ -333,6 +352,7 @@ export class ExpertNetwork {
       detail: checksumOk
         ? `SHA-256 校验通过 (${packet.checksum.slice(0, 12)}...)`
         : '校验和不匹配 — 知识包内容已被修改或损坏',
+      code: checksumOk ? null : 'CHECKSUM_MISMATCH',
     });
 
     // 7. 跳数上限与环路保护
@@ -344,19 +364,26 @@ export class ExpertNetwork {
       packet.provenanceChain.length === packet.hopCount &&
       (packet.hopCount === 1 ? packet.parentKnowledgeId === null : Boolean(packet.parentKnowledgeId));
 
+    const guardOk = hopLimitOk && noCycleOk && notDuplicatePacket && provenanceOk;
+    let guardCode: RejectionCode | null = null;
+    if (!hopLimitOk) guardCode = 'HOP_LIMIT_EXCEEDED';
+    else if (!noCycleOk) guardCode = 'ROUTING_CYCLE';
+    else if (!notDuplicatePacket) guardCode = 'DUPLICATE_PACKET';
+    else if (!provenanceOk) guardCode = 'INVALID_PROVENANCE';
+
     checks.push({
       name: '跳数限制与环路保护',
-      passed: hopLimitOk && noCycleOk && notDuplicatePacket && provenanceOk,
-      detail:
-        hopLimitOk && noCycleOk && notDuplicatePacket && provenanceOk
-          ? `第 ${packet.hopCount}/${packet.maxHops} 跳，无环路径 [${packet.visitedExperts.join(' -> ')}]`
-          : !hopLimitOk
-            ? `跳数 ${packet.hopCount} 超过上限 maxHops ${packet.maxHops}`
-            : !noCycleOk
-              ? `检测到路由环路：${this.expertId} 已在 visitedExperts 中`
-              : !notDuplicatePacket
-                ? `知识包 ${packet.packetId} 已处理过`
-                : '来源链元数据不完整',
+      passed: guardOk,
+      detail: guardOk
+        ? `第 ${packet.hopCount}/${packet.maxHops} 跳，无环路径 [${packet.visitedExperts.join(' -> ')}]`
+        : !hopLimitOk
+          ? `跳数 ${packet.hopCount} 超过上限 maxHops ${packet.maxHops}`
+          : !noCycleOk
+            ? `检测到路由环路：${this.expertId} 已在 visitedExperts 中`
+            : !notDuplicatePacket
+              ? `知识包 ${packet.packetId} 已处理过`
+              : '来源链元数据不完整',
+      code: guardCode,
     });
 
     // 8. 思维链轨迹完整性（仅 knowledgeType === 'reasoning_trace' 时强制校验）
@@ -398,6 +425,7 @@ export class ExpertNetwork {
             : !stepsOk
               ? '存在未通过步级契约校验或数值越界的中间步骤'
               : '思维链终值与样本标签 y 不一致',
+        code: traceOk ? null : 'INVALID_REASONING_TRACE',
       });
     }
 
@@ -406,6 +434,7 @@ export class ExpertNetwork {
       valid: !failed,
       checks,
       rejectionReason: failed ? `${failed.name}：${failed.detail}` : null,
+      rejectionCode: failed ? (failed.code ?? null) : null,
     };
   }
 
@@ -424,119 +453,193 @@ export class ExpertNetwork {
     options: ReceiveLearnOptions
   ): TransferReport {
     const startMs = performance.now();
-    const validation = this.validateKnowledgePacket(packet);
-
-    const newMseBefore = this.mlp.evaluateMse(options.newTaskHoldout);
-    const oldMseBefore =
-      options.oldTaskHoldout && options.oldTaskHoldout.length > 0
-        ? this.mlp.evaluateMse(options.oldTaskHoldout)
-        : null;
-
-    if (!validation.valid) {
-      return {
-        id: `rep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: new Date().toISOString(),
-        packetId: packet.packetId,
-        parentKnowledgeId: packet.parentKnowledgeId,
-        sourceExpertId: packet.sourceExpertId,
-        targetExpertId: packet.targetExpertId,
-        taskLabel: packet.taskLabel,
-        hopCount: packet.hopCount,
-        maxHops: packet.maxHops,
-        provenanceChain: packet.provenanceChain,
-        sampleCount: packet.samples?.length ?? 0,
-        replaySampleCount: 0,
-        replayRatio: options.replayEnabled ? options.replayRatio : 0,
-        outcome: 'REJECTED_VALIDATION',
-        validation,
-        newTaskMseBefore: newMseBefore,
-        newTaskMseAfter: newMseBefore,
-        newTaskImprovementPct: 0,
-        oldTaskMseBefore: oldMseBefore,
-        oldTaskMseAfter: oldMseBefore,
-        oldTaskDriftRatio: 0,
-        rollbackReason: validation.rejectionReason,
-        epochCurve: [],
-        durationMs: Math.round(performance.now() - startMs),
-      };
+    if (this.txActive) {
+      throw new Error(`Concurrent re-entrant transaction detected on expert ${this.expertId}`);
     }
+    this.txActive = true;
+    try {
+      const validation = this.validateKnowledgePacket(packet);
 
-    // Step 2: Snapshot before learning
-    const snapshot = this.createSnapshot();
+      const newMseBefore = this.mlp.evaluateMse(options.newTaskHoldout);
+      const oldMseBefore =
+        options.oldTaskHoldout && options.oldTaskHoldout.length > 0
+          ? this.mlp.evaluateMse(options.oldTaskHoldout)
+          : null;
 
-    // Step 4: Replay mixing
-    const rng = createSeededRng(options.seed ?? 4242);
-    let replaySamples: Sample[] = [];
-    if (options.replayEnabled && this.replayBuffer.length > 0 && options.replayRatio > 0) {
-      const targetReplayCount = Math.max(
-        1,
-        Math.round((packet.samples.length * options.replayRatio) / Math.max(0.05, 1 - options.replayRatio))
-      );
-      for (let i = 0; i < targetReplayCount; i++) {
-        const pick = this.replayBuffer[Math.floor(rng() * this.replayBuffer.length)];
-        replaySamples.push(pick);
+      if (!validation.valid) {
+        this.txStats.rejected += 1;
+        return {
+          id: `rep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: new Date().toISOString(),
+          packetId: packet.packetId,
+          parentKnowledgeId: packet.parentKnowledgeId,
+          sourceExpertId: packet.sourceExpertId,
+          targetExpertId: packet.targetExpertId,
+          taskLabel: packet.taskLabel,
+          hopCount: packet.hopCount,
+          maxHops: packet.maxHops,
+          provenanceChain: packet.provenanceChain,
+          sampleCount: packet.samples?.length ?? 0,
+          replaySampleCount: 0,
+          replayRatio: options.replayEnabled ? options.replayRatio : 0,
+          outcome: 'REJECTED_VALIDATION',
+          validation,
+          newTaskMseBefore: newMseBefore,
+          newTaskMseAfter: newMseBefore,
+          newTaskImprovementPct: 0,
+          oldTaskMseBefore: oldMseBefore,
+          oldTaskMseAfter: oldMseBefore,
+          oldTaskDriftRatio: 0,
+          rollbackReason: validation.rejectionReason,
+          epochCurve: [],
+          durationMs: Math.round(performance.now() - startMs),
+        };
       }
-    }
 
-    const mixedTrainData = [...packet.samples, ...replaySamples];
+      // MNS 0.6: Train exclusively on an isolated staging replica (never mutate live this.mlp)
+      const stagingMlp = this.mlp.clone();
 
-    // Step 5: Train isolated parameters
-    const epochCurve = this.mlp.fit(mixedTrainData, {
-      epochs: options.epochs,
-      batchSize: 64,
-      learningRate: 0.012,
-      lrDecay: options.lrDecay ?? 'cosine',
-      seed: (options.seed ?? 4242) + 7,
-      onEvaluateEpoch: (epoch) => {
-        if (epoch === 1 || epoch === options.epochs || epoch % 8 === 0) {
-          return {
-            newTaskMse: this.mlp.evaluateMse(options.newTaskHoldout),
-            oldTaskMse:
-              options.oldTaskHoldout && options.oldTaskHoldout.length > 0
-                ? this.mlp.evaluateMse(options.oldTaskHoldout)
-                : undefined,
-          };
+      const rng = createSeededRng(options.seed ?? 4242);
+      const replaySamples: Sample[] = [];
+      if (options.replayEnabled && this.replayBuffer.length > 0 && options.replayRatio > 0) {
+        const targetReplayCount = Math.max(
+          1,
+          Math.round((packet.samples.length * options.replayRatio) / Math.max(0.05, 1 - options.replayRatio))
+        );
+        for (let i = 0; i < targetReplayCount; i++) {
+          const pick = this.replayBuffer[Math.floor(rng() * this.replayBuffer.length)];
+          replaySamples.push(pick);
         }
-        return undefined;
-      },
-    });
-
-    // Step 6: Evaluate post-update performance on independent holdout sets
-    const newMseAfter = this.mlp.evaluateMse(options.newTaskHoldout);
-    const oldMseAfter =
-      options.oldTaskHoldout && options.oldTaskHoldout.length > 0
-        ? this.mlp.evaluateMse(options.oldTaskHoldout)
-        : null;
-
-    const newImprovementPct =
-      newMseBefore > 0 ? ((newMseBefore - newMseAfter) / newMseBefore) * 100 : 0;
-
-    const improvedEnough =
-      newMseAfter <= newMseBefore * (1 - options.minImprovementRatio);
-
-    let oldTaskWithinThreshold = true;
-    let oldDriftRatio: number | null = null;
-    if (oldMseBefore !== null && oldMseAfter !== null) {
-      oldDriftRatio = oldMseBefore > 1e-9 ? (oldMseAfter - oldMseBefore) / oldMseBefore : 0;
-      const allowedOldMse =
-        oldMseBefore * (1 + options.maxForgettingRatio) + options.forgettingAbsTolerance;
-      oldTaskWithinThreshold = oldMseAfter <= allowedOldMse;
-    }
-
-    // Step 7: Acceptance / Rollback decision
-    if (!improvedEnough || !oldTaskWithinThreshold) {
-      this.restoreSnapshot(snapshot);
-      const reasons: string[] = [];
-      if (!improvedEnough) {
-        reasons.push(
-          `新任务 MSE 未达改善阈值 (${newMseBefore.toFixed(5)} -> ${newMseAfter.toFixed(5)})`
-        );
       }
-      if (!oldTaskWithinThreshold && oldMseBefore !== null && oldMseAfter !== null) {
-        reasons.push(
-          `旧任务遗忘幅度超过阈值 (${oldMseBefore.toFixed(5)} -> ${oldMseAfter.toFixed(5)})`
-        );
+
+      const mixedTrainData = [...packet.samples, ...replaySamples];
+
+      let epochCurve: EpochMetric[];
+      try {
+        epochCurve = stagingMlp.fit(mixedTrainData, {
+          epochs: options.epochs,
+          batchSize: 64,
+          learningRate: 0.012,
+          lrDecay: options.lrDecay ?? 'cosine',
+          seed: (options.seed ?? 4242) + 7,
+          onEvaluateEpoch: (epoch, trainLoss) => {
+            options.onEpochHook?.(epoch, trainLoss);
+            if (epoch === 1 || epoch === options.epochs || epoch % 8 === 0) {
+              return {
+                newTaskMse: stagingMlp.evaluateMse(options.newTaskHoldout),
+                oldTaskMse:
+                  options.oldTaskHoldout && options.oldTaskHoldout.length > 0
+                    ? stagingMlp.evaluateMse(options.oldTaskHoldout)
+                    : undefined,
+              };
+            }
+            return undefined;
+          },
+        });
+      } catch (err) {
+        this.txStats.abortedExceptions += 1;
+        this.txStats.rolledBack += 1;
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          id: `rep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: new Date().toISOString(),
+          packetId: packet.packetId,
+          parentKnowledgeId: packet.parentKnowledgeId,
+          sourceExpertId: packet.sourceExpertId,
+          targetExpertId: packet.targetExpertId,
+          taskLabel: packet.taskLabel,
+          hopCount: packet.hopCount,
+          maxHops: packet.maxHops,
+          provenanceChain: packet.provenanceChain,
+          sampleCount: packet.samples.length,
+          replaySampleCount: replaySamples.length,
+          replayRatio: options.replayEnabled ? options.replayRatio : 0,
+          outcome: 'ROLLED_BACK',
+          validation,
+          newTaskMseBefore: newMseBefore,
+          newTaskMseAfter: newMseBefore,
+          newTaskImprovementPct: 0,
+          oldTaskMseBefore: oldMseBefore,
+          oldTaskMseAfter: oldMseBefore,
+          oldTaskDriftRatio: 0,
+          rollbackReason: `训练中途异常中止（事务已回滚，主模型未受影响）：${msg}`,
+          epochCurve: [],
+          durationMs: Math.round(performance.now() - startMs),
+        };
       }
+
+      // Evaluate staging replica on independent holdouts
+      const newMseAfter = stagingMlp.evaluateMse(options.newTaskHoldout);
+      const oldMseAfter =
+        options.oldTaskHoldout && options.oldTaskHoldout.length > 0
+          ? stagingMlp.evaluateMse(options.oldTaskHoldout)
+          : null;
+
+      const newImprovementPct =
+        newMseBefore > 0 ? ((newMseBefore - newMseAfter) / newMseBefore) * 100 : 0;
+
+      const improvedEnough =
+        newMseAfter <= newMseBefore * (1 - options.minImprovementRatio);
+
+      let oldTaskWithinThreshold = true;
+      let oldDriftRatio: number | null = null;
+      if (oldMseBefore !== null && oldMseAfter !== null) {
+        oldDriftRatio = oldMseBefore > 1e-9 ? (oldMseAfter - oldMseBefore) / oldMseBefore : 0;
+        const allowedOldMse =
+          oldMseBefore * (1 + options.maxForgettingRatio) + options.forgettingAbsTolerance;
+        oldTaskWithinThreshold = oldMseAfter <= allowedOldMse;
+      }
+
+      if (!improvedEnough || !oldTaskWithinThreshold) {
+        this.txStats.rolledBack += 1;
+        const reasons: string[] = [];
+        if (!improvedEnough) {
+          reasons.push(
+            `新任务 MSE 未达改善阈值 (${newMseBefore.toFixed(5)} -> ${newMseAfter.toFixed(5)})`
+          );
+        }
+        if (!oldTaskWithinThreshold && oldMseBefore !== null && oldMseAfter !== null) {
+          reasons.push(
+            `旧任务遗忘幅度超过阈值 (${oldMseBefore.toFixed(5)} -> ${oldMseAfter.toFixed(5)})`
+          );
+        }
+
+        return {
+          id: `rep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: new Date().toISOString(),
+          packetId: packet.packetId,
+          parentKnowledgeId: packet.parentKnowledgeId,
+          sourceExpertId: packet.sourceExpertId,
+          targetExpertId: packet.targetExpertId,
+          taskLabel: packet.taskLabel,
+          hopCount: packet.hopCount,
+          maxHops: packet.maxHops,
+          provenanceChain: packet.provenanceChain,
+          sampleCount: packet.samples.length,
+          replaySampleCount: replaySamples.length,
+          replayRatio: options.replayEnabled ? options.replayRatio : 0,
+          outcome: 'ROLLED_BACK',
+          validation,
+          newTaskMseBefore: newMseBefore,
+          newTaskMseAfter: newMseAfter,
+          newTaskImprovementPct: newImprovementPct,
+          oldTaskMseBefore: oldMseBefore,
+          oldTaskMseAfter: oldMseAfter,
+          oldTaskDriftRatio: oldDriftRatio,
+          rollbackReason: reasons.join('; '),
+          epochCurve,
+          durationMs: Math.round(performance.now() - startMs),
+        };
+      }
+
+      // Atomic commit of verified staging replica
+      this.mlp = stagingMlp;
+      this.versionMinor += 1;
+      this.versionPatch = 0;
+      this.modelVersion = `v1.${this.versionMinor}.${this.versionPatch}`;
+      this.knownTasks.add(packet.taskLabel);
+      this.acceptedPacketIds.push(packet.packetId);
+      this.txStats.committed += 1;
 
       return {
         id: `rep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -552,7 +655,7 @@ export class ExpertNetwork {
         sampleCount: packet.samples.length,
         replaySampleCount: replaySamples.length,
         replayRatio: options.replayEnabled ? options.replayRatio : 0,
-        outcome: 'ROLLED_BACK',
+        outcome: 'ACCEPTED',
         validation,
         newTaskMseBefore: newMseBefore,
         newTaskMseAfter: newMseAfter,
@@ -560,45 +663,13 @@ export class ExpertNetwork {
         oldTaskMseBefore: oldMseBefore,
         oldTaskMseAfter: oldMseAfter,
         oldTaskDriftRatio: oldDriftRatio,
-        rollbackReason: reasons.join('; '),
+        rollbackReason: null,
         epochCurve,
         durationMs: Math.round(performance.now() - startMs),
       };
+    } finally {
+      this.txActive = false;
     }
-
-    // Accepted update
-    this.versionMinor += 1;
-    this.versionPatch = 0;
-    this.modelVersion = `v1.${this.versionMinor}.${this.versionPatch}`;
-    this.knownTasks.add(packet.taskLabel);
-    this.acceptedPacketIds.push(packet.packetId);
-
-    return {
-      id: `rep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-      timestamp: new Date().toISOString(),
-      packetId: packet.packetId,
-      parentKnowledgeId: packet.parentKnowledgeId,
-      sourceExpertId: packet.sourceExpertId,
-      targetExpertId: packet.targetExpertId,
-      taskLabel: packet.taskLabel,
-      hopCount: packet.hopCount,
-      maxHops: packet.maxHops,
-      provenanceChain: packet.provenanceChain,
-      sampleCount: packet.samples.length,
-      replaySampleCount: replaySamples.length,
-      replayRatio: options.replayEnabled ? options.replayRatio : 0,
-      outcome: 'ACCEPTED',
-      validation,
-      newTaskMseBefore: newMseBefore,
-      newTaskMseAfter: newMseAfter,
-      newTaskImprovementPct: newImprovementPct,
-      oldTaskMseBefore: oldMseBefore,
-      oldTaskMseAfter: oldMseAfter,
-      oldTaskDriftRatio: oldDriftRatio,
-      rollbackReason: null,
-      epochCurve,
-      durationMs: Math.round(performance.now() - startMs),
-    };
   }
 
   public getSummary(

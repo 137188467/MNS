@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 import time
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .crypto import compute_packet_checksum
 from .mlp import CpuMlp
@@ -15,8 +16,10 @@ from .types import (
     OldTaskId,
     PacketValidationResult,
     ProvenanceEntry,
+    RejectionCode,
     Sample,
     TaskId,
+    TransactionStats,
     TransferReport,
     ValidationCheck,
 )
@@ -50,10 +53,21 @@ class ExpertNetwork:
         self._replay_buffer: List[Sample] = []
         self._accepted_packet_ids: List[str] = []
         self._packet_counter = 0
+        self._tx_lock = threading.RLock()
+        self._tx_stats = TransactionStats()
 
     @property
     def model_version(self) -> str:
         return self._model_version
+
+    def get_transaction_stats(self) -> TransactionStats:
+        with self._tx_lock:
+            return TransactionStats(
+                committed=self._tx_stats.committed,
+                rolled_back=self._tx_stats.rolled_back,
+                rejected=self._tx_stats.rejected,
+                aborted_exceptions=self._tx_stats.aborted_exceptions,
+            )
 
     @property
     def parameter_count(self) -> int:
@@ -103,10 +117,13 @@ class ExpertNetwork:
         )
 
     def predict(self, x: Sequence[float]) -> float:
-        return self._mlp.predict(x)
+        # Lock-free read of the atomically-swapped live MLP reference
+        live_mlp = self._mlp
+        return live_mlp.predict(x)
 
     def evaluate_mse(self, samples: Sequence[Sample]) -> float:
-        return self._mlp.evaluate_mse(samples)
+        live_mlp = self._mlp
+        return live_mlp.evaluate_mse(samples)
 
     def create_snapshot(self) -> ModelSnapshot:
         weights, biases = self._mlp.export_parameters()
@@ -210,6 +227,7 @@ class ExpertNetwork:
                     if recipient_ok
                     else f"预期收件人 {self.expert_id}，实际为 {packet.target_expert_id}"
                 ),
+                code=None if recipient_ok else "RECIPIENT_MISMATCH",
             )
         )
 
@@ -229,11 +247,12 @@ class ExpertNetwork:
                     if (type_ok and task_ok)
                     else f"非法类型 ({packet.knowledge_type}) 或任务 ({packet.task_label})"
                 ),
+                code=None if (type_ok and task_ok) else "INVALID_TYPE_OR_TASK",
             )
         )
 
         # 3. 输入结构与样本数量
-        count_ok = isinstance(packet.samples, list) and 20 <= len(packet.samples) <= 10000
+        count_ok = isinstance(packet.samples, (list, tuple)) and 20 <= len(packet.samples) <= 10000
         dim_ok = count_ok and all(
             len(s.x) == 2 and isinstance(s.y, (int, float)) for s in packet.samples
         )
@@ -246,6 +265,7 @@ class ExpertNetwork:
                     if (count_ok and dim_ok)
                     else f"样本数量 ({len(packet.samples) if packet.samples else 0}) 或向量维度不合法"
                 ),
+                code=None if (count_ok and dim_ok) else "INVALID_STRUCTURE",
             )
         )
 
@@ -269,6 +289,7 @@ class ExpertNetwork:
                     if (finite_ok and range_ok)
                     else ("包含 NaN 或 Infinity 非法数值" if not finite_ok else "样本数值超出允许作用域边界")
                 ),
+                code=None if (finite_ok and range_ok) else "INVALID_NUMERIC_OR_RANGE",
             )
         )
 
@@ -284,6 +305,7 @@ class ExpertNetwork:
                 name="样本重复率检查",
                 passed=dup_ok,
                 detail=f"重复率 {dup_ratio * 100:.2f}%（阈值 ≤ 15.00%）",
+                code=None if dup_ok else "EXCESSIVE_DUPLICATES",
             )
         )
 
@@ -317,6 +339,7 @@ class ExpertNetwork:
                     if checksum_ok
                     else "校验和不匹配 — 知识包内容已被修改或损坏"
                 ),
+                code=None if checksum_ok else "CHECKSUM_MISMATCH",
             )
         )
 
@@ -325,7 +348,7 @@ class ExpertNetwork:
         no_cycle_ok = self.expert_id not in packet.visited_experts
         not_dup_pkt = packet.packet_id not in self._accepted_packet_ids
         provenance_ok = (
-            isinstance(packet.provenance_chain, list)
+            isinstance(packet.provenance_chain, (list, tuple))
             and len(packet.provenance_chain) == packet.hop_count
             and (
                 packet.parent_knowledge_id is None
@@ -334,6 +357,7 @@ class ExpertNetwork:
             )
         )
         guard_ok = hop_limit_ok and no_cycle_ok and not_dup_pkt and provenance_ok
+        guard_code: Optional[RejectionCode] = None
         if guard_ok:
             guard_detail = (
                 f"第 {packet.hop_count}/{packet.max_hops} 跳，"
@@ -341,22 +365,31 @@ class ExpertNetwork:
             )
         elif not hop_limit_ok:
             guard_detail = f"跳数 {packet.hop_count} 超过上限 maxHops {packet.max_hops}"
+            guard_code = "HOP_LIMIT_EXCEEDED"
         elif not no_cycle_ok:
             guard_detail = f"检测到路由环路：{self.expert_id} 已在 visitedExperts 中"
+            guard_code = "ROUTING_CYCLE"
         elif not not_dup_pkt:
             guard_detail = f"知识包 {packet.packet_id} 已处理过"
+            guard_code = "DUPLICATE_PACKET"
         else:
             guard_detail = "来源链元数据不完整"
+            guard_code = "INVALID_PROVENANCE"
 
         checks.append(
-            ValidationCheck(name="跳数限制与环路保护", passed=guard_ok, detail=guard_detail)
+            ValidationCheck(
+                name="跳数限制与环路保护",
+                passed=guard_ok,
+                detail=guard_detail,
+                code=guard_code,
+            )
         )
 
         # 8. 思维链轨迹完整性（仅 knowledge_type == "reasoning_trace" 时强制校验）
         if packet.knowledge_type == "reasoning_trace":
             traces = packet.reasoning_traces
             traces_aligned = (
-                isinstance(traces, list)
+                isinstance(traces, (list, tuple))
                 and len(traces) == len(packet.samples)
                 and len(traces) > 0
             )
@@ -395,6 +428,7 @@ class ExpertNetwork:
                     name="思维链轨迹完整性",
                     passed=trace_ok,
                     detail=trace_detail,
+                    code=None if trace_ok else "INVALID_REASONING_TRACE",
                 )
             )
 
@@ -403,6 +437,7 @@ class ExpertNetwork:
             valid=failed is None,
             checks=checks,
             rejection_reason=f"{failed.name}：{failed.detail}" if failed else None,
+            rejection_code=failed.code if failed else None,
         )
 
     def receive_and_learn(
@@ -419,118 +454,207 @@ class ExpertNetwork:
         min_improvement_ratio: float,
         lr_decay: str = "cosine",
         seed: int = 4242,
+        on_epoch_hook: Optional[Callable[[int, float], None]] = None,
     ) -> TransferReport:
+        """
+        MNS 0.6 Transactional Copy-on-Write Knowledge Assimilation:
+        - Serializes concurrent updates via self._tx_lock while keeping predict() lock-free.
+        - Trains exclusively on an isolated staging replica (staging_mlp = self._mlp.clone());
+          the live model is never mutated mid-training.
+        - Atomically swaps self._mlp = staging_mlp only after holdout & forgetting checks pass.
+        - Any validation failure, holdout regression, or mid-training exception discards the
+          staging replica and leaves live weights & version untouched.
+        """
         t0 = time.perf_counter()
-        validation = self.validate_knowledge_packet(packet)
+        with self._tx_lock:
+            validation = self.validate_knowledge_packet(packet)
+            live_mlp = self._mlp
 
-        new_mse_before = self._mlp.evaluate_mse(new_task_holdout)
-        old_mse_before = (
-            self._mlp.evaluate_mse(old_task_holdout)
-            if old_task_holdout and len(old_task_holdout) > 0
-            else None
-        )
-
-        now_iso = datetime.now(timezone.utc).isoformat()
-        rep_id = f"rep_{int(time.time() * 1000)}_{random.randint(1000, 9999)}"
-
-        if not validation.valid:
-            return TransferReport(
-                id=rep_id,
-                timestamp=now_iso,
-                packet_id=packet.packet_id,
-                parent_knowledge_id=packet.parent_knowledge_id,
-                source_expert_id=packet.source_expert_id,
-                target_expert_id=packet.target_expert_id,
-                task_label=packet.task_label,
-                hop_count=packet.hop_count,
-                max_hops=packet.max_hops,
-                provenance_chain=packet.provenance_chain,
-                sample_count=len(packet.samples) if packet.samples else 0,
-                replay_sample_count=0,
-                replay_ratio=replay_ratio if replay_enabled else 0.0,
-                outcome="REJECTED_VALIDATION",
-                validation=validation,
-                new_task_mse_before=new_mse_before,
-                new_task_mse_after=new_mse_before,
-                new_task_improvement_pct=0.0,
-                old_task_mse_before=old_mse_before,
-                old_task_mse_after=old_mse_before,
-                old_task_drift_ratio=0.0,
-                rollback_reason=validation.rejection_reason,
-                epoch_curve=[],
-                duration_ms=int((time.perf_counter() - t0) * 1000),
+            new_mse_before = live_mlp.evaluate_mse(new_task_holdout)
+            old_mse_before = (
+                live_mlp.evaluate_mse(old_task_holdout)
+                if old_task_holdout and len(old_task_holdout) > 0
+                else None
             )
 
-        # 2. 保存参数快照
-        snapshot = self.create_snapshot()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            rep_id = f"rep_{int(time.time() * 1000)}_{random.randint(1000, 9999)}"
 
-        # 3. Replay 混合训练样本构造
-        rng = random.Random(seed)
-        replay_samples: List[Sample] = []
-        if replay_enabled and len(self._replay_buffer) > 0 and replay_ratio > 0:
-            target_replay = max(
-                1,
-                round((len(packet.samples) * replay_ratio) / max(0.05, 1.0 - replay_ratio)),
+            if not validation.valid:
+                self._tx_stats.rejected += 1
+                return TransferReport(
+                    id=rep_id,
+                    timestamp=now_iso,
+                    packet_id=packet.packet_id,
+                    parent_knowledge_id=packet.parent_knowledge_id,
+                    source_expert_id=packet.source_expert_id,
+                    target_expert_id=packet.target_expert_id,
+                    task_label=packet.task_label,
+                    hop_count=packet.hop_count,
+                    max_hops=packet.max_hops,
+                    provenance_chain=list(packet.provenance_chain),
+                    sample_count=len(packet.samples) if packet.samples else 0,
+                    replay_sample_count=0,
+                    replay_ratio=replay_ratio if replay_enabled else 0.0,
+                    outcome="REJECTED_VALIDATION",
+                    validation=validation,
+                    new_task_mse_before=new_mse_before,
+                    new_task_mse_after=new_mse_before,
+                    new_task_improvement_pct=0.0,
+                    old_task_mse_before=old_mse_before,
+                    old_task_mse_after=old_mse_before,
+                    old_task_drift_ratio=0.0,
+                    rollback_reason=validation.rejection_reason,
+                    epoch_curve=[],
+                    duration_ms=int((time.perf_counter() - t0) * 1000),
+                )
+
+            # 2. Create isolated staging replica (never mutates live self._mlp during training)
+            staging_mlp = live_mlp.clone()
+
+            # 3. Replay mixed training batch
+            rng = random.Random(seed)
+            replay_samples: List[Sample] = []
+            if replay_enabled and len(self._replay_buffer) > 0 and replay_ratio > 0:
+                target_replay = max(
+                    1,
+                    round((len(packet.samples) * replay_ratio) / max(0.05, 1.0 - replay_ratio)),
+                )
+                replay_samples = [rng.choice(self._replay_buffer) for _ in range(target_replay)]
+
+            mixed_train = [*packet.samples, *replay_samples]
+
+            def _eval_cb(epoch: int, loss: float) -> Optional[Dict[str, float]]:
+                if on_epoch_hook is not None:
+                    on_epoch_hook(epoch, loss)
+                if epoch == 1 or epoch == epochs or epoch % 8 == 0:
+                    extra: Dict[str, float] = {
+                        "new_task_mse": staging_mlp.evaluate_mse(new_task_holdout)
+                    }
+                    if old_task_holdout and len(old_task_holdout) > 0:
+                        extra["old_task_mse"] = staging_mlp.evaluate_mse(old_task_holdout)
+                    return extra
+                return None
+
+            try:
+                epoch_curve = staging_mlp.fit(
+                    mixed_train,
+                    epochs=epochs,
+                    batch_size=64,
+                    learning_rate=0.012,
+                    seed=seed + 7,
+                    on_evaluate_epoch=_eval_cb,
+                    lr_decay=lr_decay,
+                )
+            except Exception as exc:
+                # Staging replica discarded; live self._mlp & version remain completely untouched
+                self._tx_stats.aborted_exceptions += 1
+                self._tx_stats.rolled_back += 1
+                return TransferReport(
+                    id=rep_id,
+                    timestamp=now_iso,
+                    packet_id=packet.packet_id,
+                    parent_knowledge_id=packet.parent_knowledge_id,
+                    source_expert_id=packet.source_expert_id,
+                    target_expert_id=packet.target_expert_id,
+                    task_label=packet.task_label,
+                    hop_count=packet.hop_count,
+                    max_hops=packet.max_hops,
+                    provenance_chain=list(packet.provenance_chain),
+                    sample_count=len(packet.samples),
+                    replay_sample_count=len(replay_samples),
+                    replay_ratio=replay_ratio if replay_enabled else 0.0,
+                    outcome="ROLLED_BACK",
+                    validation=validation,
+                    new_task_mse_before=new_mse_before,
+                    new_task_mse_after=new_mse_before,
+                    new_task_improvement_pct=0.0,
+                    old_task_mse_before=old_mse_before,
+                    old_task_mse_after=old_mse_before,
+                    old_task_drift_ratio=0.0,
+                    rollback_reason=f"训练中途异常中止（事务已回滚，主模型未受影响）：{exc}",
+                    epoch_curve=[],
+                    duration_ms=int((time.perf_counter() - t0) * 1000),
+                )
+
+            # 4. Evaluate staging replica on independent holdouts
+            new_mse_after = staging_mlp.evaluate_mse(new_task_holdout)
+            old_mse_after = (
+                staging_mlp.evaluate_mse(old_task_holdout)
+                if old_task_holdout and len(old_task_holdout) > 0
+                else None
             )
-            replay_samples = [rng.choice(self._replay_buffer) for _ in range(target_replay)]
-
-        mixed_train = [*packet.samples, *replay_samples]
-
-        def _eval_cb(epoch: int, _loss: float) -> Optional[Dict[str, float]]:
-            if epoch == 1 or epoch == epochs or epoch % 8 == 0:
-                extra: Dict[str, float] = {"new_task_mse": self._mlp.evaluate_mse(new_task_holdout)}
-                if old_task_holdout and len(old_task_holdout) > 0:
-                    extra["old_task_mse"] = self._mlp.evaluate_mse(old_task_holdout)
-                return extra
-            return None
-
-        epoch_curve = self._mlp.fit(
-            mixed_train,
-            epochs=epochs,
-            batch_size=64,
-            learning_rate=0.012,
-            seed=seed + 7,
-            on_evaluate_epoch=_eval_cb,
-            lr_decay=lr_decay,
-        )
-
-        # 4. 独立留出集重评估
-        new_mse_after = self._mlp.evaluate_mse(new_task_holdout)
-        old_mse_after = (
-            self._mlp.evaluate_mse(old_task_holdout)
-            if old_task_holdout and len(old_task_holdout) > 0
-            else None
-        )
-        new_improvement_pct = (
-            ((new_mse_before - new_mse_after) / new_mse_before) * 100.0
-            if new_mse_before > 0
-            else 0.0
-        )
-
-        improved_enough = new_mse_after <= new_mse_before * (1.0 - min_improvement_ratio)
-        old_within_threshold = True
-        old_drift_ratio: Optional[float] = None
-        if old_mse_before is not None and old_mse_after is not None:
-            old_drift_ratio = (
-                (old_mse_after - old_mse_before) / old_mse_before
-                if old_mse_before > 1e-9
+            new_improvement_pct = (
+                ((new_mse_before - new_mse_after) / new_mse_before) * 100.0
+                if new_mse_before > 0
                 else 0.0
             )
-            allowed_old = old_mse_before * (1.0 + max_forgetting_ratio) + forgetting_abs_tolerance
-            old_within_threshold = old_mse_after <= allowed_old
 
-        # 5. 接受或自动回滚
-        if not improved_enough or not old_within_threshold:
-            self.restore_snapshot(snapshot)
-            reasons: List[str] = []
-            if not improved_enough:
-                reasons.append(
-                    f"新任务 MSE 未达改善阈值 ({new_mse_before:.5f} -> {new_mse_after:.5f})"
+            improved_enough = new_mse_after <= new_mse_before * (1.0 - min_improvement_ratio)
+            old_within_threshold = True
+            old_drift_ratio: Optional[float] = None
+            if old_mse_before is not None and old_mse_after is not None:
+                old_drift_ratio = (
+                    (old_mse_after - old_mse_before) / old_mse_before
+                    if old_mse_before > 1e-9
+                    else 0.0
                 )
-            if not old_within_threshold and old_mse_before is not None and old_mse_after is not None:
-                reasons.append(
-                    f"旧任务遗忘幅度超过阈值 ({old_mse_before:.5f} -> {old_mse_after:.5f})"
+                allowed_old = (
+                    old_mse_before * (1.0 + max_forgetting_ratio) + forgetting_abs_tolerance
                 )
+                old_within_threshold = old_mse_after <= allowed_old
+
+            # 5. Atomic Commit or Discard Staging Replica
+            if not improved_enough or not old_within_threshold:
+                self._tx_stats.rolled_back += 1
+                reasons: List[str] = []
+                if not improved_enough:
+                    reasons.append(
+                        f"新任务 MSE 未达改善阈值 ({new_mse_before:.5f} -> {new_mse_after:.5f})"
+                    )
+                if (
+                    not old_within_threshold
+                    and old_mse_before is not None
+                    and old_mse_after is not None
+                ):
+                    reasons.append(
+                        f"旧任务遗忘幅度超过阈值 ({old_mse_before:.5f} -> {old_mse_after:.5f})"
+                    )
+
+                return TransferReport(
+                    id=rep_id,
+                    timestamp=now_iso,
+                    packet_id=packet.packet_id,
+                    parent_knowledge_id=packet.parent_knowledge_id,
+                    source_expert_id=packet.source_expert_id,
+                    target_expert_id=packet.target_expert_id,
+                    task_label=packet.task_label,
+                    hop_count=packet.hop_count,
+                    max_hops=packet.max_hops,
+                    provenance_chain=list(packet.provenance_chain),
+                    sample_count=len(packet.samples),
+                    replay_sample_count=len(replay_samples),
+                    replay_ratio=replay_ratio if replay_enabled else 0.0,
+                    outcome="ROLLED_BACK",
+                    validation=validation,
+                    new_task_mse_before=new_mse_before,
+                    new_task_mse_after=new_mse_after,
+                    new_task_improvement_pct=new_improvement_pct,
+                    old_task_mse_before=old_mse_before,
+                    old_task_mse_after=old_mse_after,
+                    old_task_drift_ratio=old_drift_ratio,
+                    rollback_reason="; ".join(reasons),
+                    epoch_curve=epoch_curve,
+                    duration_ms=int((time.perf_counter() - t0) * 1000),
+                )
+
+            # Atomic commit of verified staging replica
+            self._mlp = staging_mlp
+            self._version_minor += 1
+            self._model_version = f"v1.{self._version_minor}.0"
+            self._known_tasks.add(packet.task_label)
+            self._accepted_packet_ids.append(packet.packet_id)
+            self._tx_stats.committed += 1
 
             return TransferReport(
                 id=rep_id,
@@ -542,11 +666,11 @@ class ExpertNetwork:
                 task_label=packet.task_label,
                 hop_count=packet.hop_count,
                 max_hops=packet.max_hops,
-                provenance_chain=packet.provenance_chain,
+                provenance_chain=list(packet.provenance_chain),
                 sample_count=len(packet.samples),
                 replay_sample_count=len(replay_samples),
                 replay_ratio=replay_ratio if replay_enabled else 0.0,
-                outcome="ROLLED_BACK",
+                outcome="ACCEPTED",
                 validation=validation,
                 new_task_mse_before=new_mse_before,
                 new_task_mse_after=new_mse_after,
@@ -554,39 +678,7 @@ class ExpertNetwork:
                 old_task_mse_before=old_mse_before,
                 old_task_mse_after=old_mse_after,
                 old_task_drift_ratio=old_drift_ratio,
-                rollback_reason="; ".join(reasons),
+                rollback_reason=None,
                 epoch_curve=epoch_curve,
                 duration_ms=int((time.perf_counter() - t0) * 1000),
             )
-
-        self._version_minor += 1
-        self._model_version = f"v1.{self._version_minor}.0"
-        self._known_tasks.add(packet.task_label)
-        self._accepted_packet_ids.append(packet.packet_id)
-
-        return TransferReport(
-            id=rep_id,
-            timestamp=now_iso,
-            packet_id=packet.packet_id,
-            parent_knowledge_id=packet.parent_knowledge_id,
-            source_expert_id=packet.source_expert_id,
-            target_expert_id=packet.target_expert_id,
-            task_label=packet.task_label,
-            hop_count=packet.hop_count,
-            max_hops=packet.max_hops,
-            provenance_chain=packet.provenance_chain,
-            sample_count=len(packet.samples),
-            replay_sample_count=len(replay_samples),
-            replay_ratio=replay_ratio if replay_enabled else 0.0,
-            outcome="ACCEPTED",
-            validation=validation,
-            new_task_mse_before=new_mse_before,
-            new_task_mse_after=new_mse_after,
-            new_task_improvement_pct=new_improvement_pct,
-            old_task_mse_before=old_mse_before,
-            old_task_mse_after=old_mse_after,
-            old_task_drift_ratio=old_drift_ratio,
-            rollback_reason=None,
-            epoch_curve=epoch_curve,
-            duration_ms=int((time.perf_counter() - t0) * 1000),
-        )

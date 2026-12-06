@@ -20,34 +20,56 @@ export interface ProvenanceEntry {
   checksum: string;
 }
 
+export type RejectionCode =
+  | 'RECIPIENT_MISMATCH'
+  | 'INVALID_TYPE_OR_TASK'
+  | 'INVALID_STRUCTURE'
+  | 'INVALID_NUMERIC_OR_RANGE'
+  | 'EXCESSIVE_DUPLICATES'
+  | 'CHECKSUM_MISMATCH'
+  | 'HOP_LIMIT_EXCEEDED'
+  | 'ROUTING_CYCLE'
+  | 'DUPLICATE_PACKET'
+  | 'INVALID_PROVENANCE'
+  | 'INVALID_REASONING_TRACE';
+
 export interface KnowledgePacket {
-  packetId: string;
-  sourceExpertId: string;
-  targetExpertId: string;
-  modelVersion: string;
-  parentKnowledgeId: string | null;
-  provenanceChain: ProvenanceEntry[];
-  knowledgeType: 'pseudo_labels' | 'supervised_samples' | 'reasoning_trace';
-  taskLabel: TaskId;
-  createdAt: string;
-  hopCount: number;
-  maxHops: number;
-  visitedExperts: string[];
-  samples: Sample[];
-  checksum: string;
-  reasoningTraces?: ReasoningTrace[];
+  readonly packetId: string;
+  readonly sourceExpertId: string;
+  readonly targetExpertId: string;
+  readonly modelVersion: string;
+  readonly parentKnowledgeId: string | null;
+  readonly provenanceChain: readonly ProvenanceEntry[];
+  readonly knowledgeType: 'pseudo_labels' | 'supervised_samples' | 'reasoning_trace';
+  readonly taskLabel: TaskId;
+  readonly createdAt: string;
+  readonly hopCount: number;
+  readonly maxHops: number;
+  readonly visitedExperts: readonly string[];
+  readonly samples: readonly Sample[];
+  readonly checksum: string;
+  readonly reasoningTraces?: readonly ReasoningTrace[];
 }
 
 export interface ValidationCheck {
   name: string;
   passed: boolean;
   detail: string;
+  code?: RejectionCode | null;
 }
 
 export interface PacketValidationResult {
   valid: boolean;
   checks: ValidationCheck[];
   rejectionReason: string | null;
+  rejectionCode?: RejectionCode | null;
+}
+
+export interface TransactionStats {
+  committed: number;
+  rolledBack: number;
+  rejected: number;
+  abortedExceptions: number;
 }
 
 export interface ModelSnapshot {
@@ -77,7 +99,7 @@ export interface TransferReport {
   taskLabel: TaskId;
   hopCount: number;
   maxHops: number;
-  provenanceChain: ProvenanceEntry[];
+  provenanceChain: readonly ProvenanceEntry[];
   sampleCount: number;
   replaySampleCount: number;
   replayRatio: number;

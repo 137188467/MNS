@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import math
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from mns_py.cot import (
     ChainExecutor,
@@ -130,42 +134,49 @@ class TestMns04Suite(unittest.TestCase):
             max_hops=3,
         )
 
-        def _rehash(pkt):
-            pkt.checksum = compute_packet_checksum(
-                packet_id=pkt.packet_id,
-                source_expert_id=pkt.source_expert_id,
-                target_expert_id=pkt.target_expert_id,
-                model_version=pkt.model_version,
-                parent_knowledge_id=pkt.parent_knowledge_id,
-                knowledge_type=pkt.knowledge_type,
-                task_label=pkt.task_label,
-                created_at=pkt.created_at,
-                hop_count=pkt.hop_count,
-                max_hops=pkt.max_hops,
-                visited_experts=pkt.visited_experts,
-                samples=pkt.samples,
-            )
+        def _with_samples(pkt, new_samples, rehash: bool):
+            updated = dataclasses.replace(pkt, samples=tuple(new_samples))
+            if rehash:
+                new_sum = compute_packet_checksum(
+                    packet_id=updated.packet_id,
+                    source_expert_id=updated.source_expert_id,
+                    target_expert_id=updated.target_expert_id,
+                    model_version=updated.model_version,
+                    parent_knowledge_id=updated.parent_knowledge_id,
+                    knowledge_type=updated.knowledge_type,
+                    task_label=updated.task_label,
+                    created_at=updated.created_at,
+                    hop_count=updated.hop_count,
+                    max_hops=updated.max_hops,
+                    visited_experts=updated.visited_experts,
+                    samples=updated.samples,
+                )
+                updated = dataclasses.replace(updated, checksum=new_sum)
+            return updated
 
-        nan_pkt = copy.deepcopy(base_pkt)
-        nan_pkt.samples[0] = Sample(x=nan_pkt.samples[0].x, y=math.nan)
+        nan_samples = list(base_pkt.samples)
+        nan_samples[0] = Sample(x=nan_samples[0].x, y=math.nan)
+        nan_pkt = _with_samples(base_pkt, nan_samples, rehash=False)
 
-        range_pkt = copy.deepcopy(base_pkt)
-        range_pkt.samples[0] = Sample(x=(9.5, 0.2), y=range_pkt.samples[0].y)
-        _rehash(range_pkt)
+        range_samples = list(base_pkt.samples)
+        range_samples[0] = Sample(x=(9.5, 0.2), y=range_samples[0].y)
+        range_pkt = _with_samples(base_pkt, range_samples, rehash=True)
 
-        dup_pkt = copy.deepcopy(base_pkt)
+        dup_samples = list(base_pkt.samples)
         for i in range(1, 40):
-            dup_pkt.samples[i] = Sample(x=dup_pkt.samples[0].x, y=dup_pkt.samples[0].y)
-        _rehash(dup_pkt)
+            dup_samples[i] = Sample(x=dup_samples[0].x, y=dup_samples[0].y)
+        dup_pkt = _with_samples(base_pkt, dup_samples, rehash=True)
 
-        tampered_pkt = copy.deepcopy(base_pkt)
-        tampered_pkt.samples[5] = Sample(
-            x=tampered_pkt.samples[5].x, y=tampered_pkt.samples[5].y + 0.25
+        tampered_samples = list(base_pkt.samples)
+        tampered_samples[5] = Sample(
+            x=tampered_samples[5].x, y=tampered_samples[5].y + 0.25
         )
+        tampered_pkt = _with_samples(base_pkt, tampered_samples, rehash=False)
 
         for bad_pkt in (nan_pkt, range_pkt, dup_pkt, tampered_pkt):
             res = expert_b.validate_knowledge_packet(bad_pkt)
             self.assertFalse(res.valid)
+            self.assertIsNotNone(res.rejection_code)
 
     def test_04_poisoned_packet_triggers_snapshot_rollback(self) -> None:
         orch = self._make_orch()
@@ -539,6 +550,174 @@ class TestMns04Suite(unittest.TestCase):
         self.assertEqual(report.steady_backtrack_rate_pct, 0.0)
         self.assertAlmostEqual(report.steady_avg_calls, 3.0, places=4)
         self.assertLess(report.steady_mse, 0.015 if not HAS_NUMPY else 0.005)
+
+    def test_20_knowledge_packet_immutability(self) -> None:
+        orch = self._make_orch()
+        expert_a = orch.get_expert("network_A")
+        pkt = expert_a.emit_knowledge_packet(
+            target_expert_id="network_B",
+            task_label="multiply",
+            query_inputs=orch.datasets.transfer_query_ab[:40],
+            max_hops=3,
+        )
+        self.assertIsInstance(pkt.samples, tuple)
+        self.assertIsInstance(pkt.visited_experts, tuple)
+        self.assertIsInstance(pkt.provenance_chain, tuple)
+
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            pkt.checksum = "0" * 64  # type: ignore[misc]
+        with self.assertRaises(TypeError):
+            pkt.samples[0] = Sample(x=(0.0, 0.0), y=0.0)  # type: ignore[index]
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            pkt.samples[0].y = 9.9  # type: ignore[misc]
+
+    def test_21_duplicate_packet_idempotency_and_mid_training_exception_abort(self) -> None:
+        orch = self._make_orch()
+        orch.train_baselines()
+        expert_a = orch.get_expert("network_A")
+        expert_b = orch.get_expert("network_B")
+
+        pkt = expert_a.emit_knowledge_packet(
+            target_expert_id="network_B",
+            task_label="multiply",
+            query_inputs=orch.datasets.transfer_query_ab,
+            max_hops=3,
+        )
+
+        # 1) Mid-training exception must abort transaction without mutating live weights or version
+        ver_before = expert_b.model_version
+        probe_before = expert_b.predict((0.42, -0.57))
+
+        def _crash_at_epoch_3(epoch: int, _loss: float) -> None:
+            if epoch == 3:
+                raise RuntimeError("simulated mid-training crash")
+
+        aborted_rep = expert_b.receive_and_learn(
+            pkt,
+            new_task_holdout=orch.datasets.independent_holdout,
+            old_task_holdout=orch.datasets.student_b_old_holdout,
+            epochs=20,
+            replay_enabled=True,
+            replay_ratio=0.30,
+            max_forgetting_ratio=0.60,
+            forgetting_abs_tolerance=0.008,
+            min_improvement_ratio=0.10,
+            on_epoch_hook=_crash_at_epoch_3,
+        )
+        self.assertEqual(aborted_rep.outcome, "ROLLED_BACK")
+        self.assertIn("simulated mid-training crash", aborted_rep.rollback_reason or "")
+        self.assertEqual(expert_b.model_version, ver_before)
+        self.assertLess(abs(expert_b.predict((0.42, -0.57)) - probe_before), 1e-12)
+        self.assertEqual(expert_b.get_transaction_stats().aborted_exceptions, 1)
+
+        # 2) Same packet can now succeed cleanly after aborted transaction
+        ok_rep = expert_b.receive_and_learn(
+            pkt,
+            new_task_holdout=orch.datasets.independent_holdout,
+            old_task_holdout=orch.datasets.student_b_old_holdout,
+            epochs=self.student_epochs,
+            replay_enabled=True,
+            replay_ratio=0.30,
+            max_forgetting_ratio=0.60,
+            forgetting_abs_tolerance=0.008,
+            min_improvement_ratio=0.10,
+        )
+        self.assertEqual(ok_rep.outcome, "ACCEPTED")
+        ver_committed = expert_b.model_version
+        probe_committed = expert_b.predict((0.42, -0.57))
+
+        # 3) Duplicate replay of the exact same packet_id must be rejected without mutation
+        dup_rep = expert_b.receive_and_learn(
+            pkt,
+            new_task_holdout=orch.datasets.independent_holdout,
+            old_task_holdout=orch.datasets.student_b_old_holdout,
+            epochs=10,
+            replay_enabled=True,
+            replay_ratio=0.30,
+            max_forgetting_ratio=0.60,
+            forgetting_abs_tolerance=0.008,
+            min_improvement_ratio=0.10,
+        )
+        self.assertEqual(dup_rep.outcome, "REJECTED_VALIDATION")
+        self.assertEqual(dup_rep.validation.rejection_code, "DUPLICATE_PACKET")
+        self.assertEqual(expert_b.model_version, ver_committed)
+        self.assertLess(abs(expert_b.predict((0.42, -0.57)) - probe_committed), 1e-12)
+
+    def test_22_concurrent_updates_and_lockfree_readers_consistency(self) -> None:
+        orch = self._make_orch()
+        orch.train_baselines()
+        expert_a = orch.get_expert("network_A")
+        expert_b = orch.get_expert("network_B")
+
+        valid_pkt = expert_a.emit_knowledge_packet(
+            target_expert_id="network_B",
+            task_label="multiply",
+            query_inputs=orch.datasets.transfer_query_ab,
+            max_hops=3,
+        )
+        poison_pkt = build_poisoned_packet(
+            "network_A",
+            "network_B",
+            "multiply",
+            orch.datasets.transfer_query_ab,
+            3,
+        )
+
+        # Capture exact pre-commit baseline prediction; readers must only ever observe
+        # either pre-commit or post-commit finite predictions (never poisoned/partial state)
+        probe_x = (0.6, -0.5)
+        pre_val = expert_b.predict(probe_x)
+        stop_readers = threading.Event()
+        observed_values: list[float] = []
+
+        def _reader_loop() -> None:
+            while not stop_readers.is_set():
+                val = expert_b.predict(probe_x)
+                observed_values.append(val)
+                time.sleep(0.0005)
+
+        reader_thread = threading.Thread(target=_reader_loop)
+        reader_thread.start()
+
+        def _submit(pkt):
+            return expert_b.receive_and_learn(
+                pkt,
+                new_task_holdout=orch.datasets.independent_holdout,
+                old_task_holdout=orch.datasets.student_b_old_holdout,
+                epochs=self.student_epochs,
+                replay_enabled=True,
+                replay_ratio=0.30,
+                max_forgetting_ratio=0.60,
+                forgetting_abs_tolerance=0.008,
+                min_improvement_ratio=0.10,
+            )
+
+        try:
+            # Concurrently submit 2 identical valid packets + 1 poisoned packet
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futs = [
+                    pool.submit(_submit, valid_pkt),
+                    pool.submit(_submit, valid_pkt),
+                    pool.submit(_submit, poison_pkt),
+                ]
+                reports = [f.result() for f in futs]
+        finally:
+            stop_readers.set()
+            reader_thread.join(timeout=5.0)
+
+        post_val = expert_b.predict(probe_x)
+        outcomes = [r.outcome for r in reports]
+        self.assertEqual(outcomes.count("ACCEPTED"), 1)
+        self.assertEqual(outcomes.count("REJECTED_VALIDATION"), 1)
+        self.assertEqual(outcomes.count("ROLLED_BACK"), 1)
+
+        # Every concurrent reader observation must match EITHER pre_val OR post_val (atomic swap!)
+        self.assertGreater(len(observed_values), 0)
+        for v in observed_values:
+            self.assertTrue(
+                abs(v - pre_val) < 1e-12 or abs(v - post_val) < 1e-12,
+                f"Reader observed non-atomic intermediate/poisoned prediction {v} (pre={pre_val}, post={post_val})",
+            )
 
 
 if __name__ == "__main__":

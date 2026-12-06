@@ -79,15 +79,16 @@ python -m mns_py.benchmark_cot_phase3
 npm test
 npm run lint
 npm run build
-python -m pytest -v mns_py/test_mns.py
+python -m pytest -v mns_py/test_mns.py mns_py/test_cross_impl.py
 ```
 
 最近一次本地验证：
 
 | 检查 | 结果 |
 | --- | --- |
-| TypeScript 自动测试 | 19/19 通过 |
-| Python pytest（`.venv` + NumPy 2.5.5） | 19/19 通过，37.19 秒 |
+| TypeScript 自动测试 | 22/22 通过 |
+| Python pytest（`.venv` + NumPy 2.5.5，含跨实现一致性） | 23/23 通过 |
+| Python ↔ TypeScript 跨实现一致性（`test_cross_impl.py`） | 14 组知识包 SHA-256 / `RejectionCode` 100% 一致；50 样本共享快照前向误差 `< 1e-12` |
 | TypeScript 类型检查 | 通过 |
 | Vite 生产构建 | 通过；Vite 对配置中的 `__dirname` 发出兼容性提示 |
 | MNS 0.5 批量基准（3 任务 × 5 种子） | 30 组评测完成，68.4 秒，零校准/留出重叠 |
@@ -111,11 +112,11 @@ Python 测试在 NumPy 不可用时会自动缩小样本规模并走纯 Python �
 2. 已抽离可复用的 `MultiExpertInferenceEngine` 推理 API（Python + TypeScript 双端同步），实现固定权重、输入条件软门控、Top-1 与 Top-2 稀疏路由。
 3. 已建立 3 任务 × 5 种子 × 双基准模式（三域分离 + 边界过渡混合）评测脚本 `mns_py/benchmark_mns05.py`，对比误差、稳定性、调用次数与延迟，并确保校准集与留出集零重叠。
 
-### MNS 0.6：同进程协作可靠性
+### MNS 0.6：同进程协作可靠性（已完成）
 
-1. 让专家只通过固定接口交互，知识包使用不可变数据结构。
-2. 以副本/快照完成训练，通过验证后原子提交模型状态；加入重复请求、并发更新和中途异常测试。
-3. 统一 TypeScript 与 Python 的数据格式、拒绝理由和基准结果，加入跨实现一致性测试。
+1. 已在 Python（`frozen=True` + `tuple`）与 TypeScript（`readonly` + `freezeKnowledgePacket` 深度冻结）中实现不可变知识包，禁止跨专家或接收端直接篡改数据包。
+2. 已将 `receive_and_learn` 升级为 **Copy-on-Write 副本训练 + 原子提交**（隔离 `staging_mlp` 副本训练，验证通过后原子替换主模型引用），配合线程锁与重入护栏，覆盖重复请求幂等拦截、并发读写隔离与训练中途异常中止测试。
+3. 已统一 Python 与 TypeScript 的规范 8 位小数 SHA-256 摘要、JSON 序列化及 `RejectionCode` 拒绝码，并建立自动化跨实现一致性套件（`mns_py/test_cross_impl.py` + `src/mns/crossImplCli.ts`）。
 
 ### MNS 1.0：身份认证与可恢复运行
 

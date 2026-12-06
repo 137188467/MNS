@@ -18,12 +18,19 @@ from .types import (
     ProvenanceEntry,
     ReasoningStep,
     ReasoningTrace,
+    RejectionCode,
     Sample,
     StepContract,
     StrategyEvaluation,
     StrategyRegimeMetric,
+    TransactionStats,
     TransferReport,
     ValidationCheck,
+)
+from .crypto import (
+    compute_packet_checksum,
+    packet_from_canonical_dict,
+    packet_to_canonical_dict,
 )
 from .cot import (
     ChainExecutor,
