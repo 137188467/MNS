@@ -1,3 +1,26 @@
+import {
+  buildM2AddressDataset,
+  evaluateM2ByGroup,
+  hasIllegalBioesSequence,
+} from './addressDataset';
+import { AddressMultiExpertEngine } from './addressEnsemble';
+import { loadAddressGazetteer } from './addressGazetteer';
+import {
+  bioesToSpans,
+  detectScriptProfile,
+  evaluateAddressPredictions,
+  spansToBioes,
+  tokenizeAddress,
+} from './addressSchema';
+import {
+  AddressSequenceTagger,
+  buildM1StarterAddressCorpus,
+  emitSequenceKnowledgePacket,
+  isLegalBioesEnd,
+  isLegalBioesStart,
+  isLegalBioesTransition,
+  viterbiDecodeBioes,
+} from './addressTagger';
 import { computePacketChecksum } from './crypto';
 import {
   ChainExecutor,
@@ -1164,6 +1187,246 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
               expected: '训练副本期间 live predict 保持 preVal 不变，重入事务被阻断，提交后原子切换为 postVal',
               actual: `liveIsolated=${sawConsistentLiveDuringTrain}, reentrantBlocked=${reentrantBlocked}, pre=${preVal.toFixed(4)}->post=${postVal.toFixed(4)}`,
               detail: '验证 Copy-on-Write 副本训练与原子提交隔离性。',
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_address_m0_m1_multilingual_sequence_tagger',
+      name: '地址识别 M0+M1：简/繁/英/混写分词、多分类 Softmax 标注、Viterbi 合法解码与序列知识包',
+      run: () =>
+        measureTest(
+          'test_address_m0_m1_multilingual_sequence_tagger',
+          '地址识别 M0+M1：简/繁/英/混写分词、多分类 Softmax 标注、Viterbi 合法解码与序列知识包',
+          '地址识别 M0+M1',
+          () => {
+            const scriptsOk =
+              detectScriptProfile('广东省深圳市南山区粤海街道高新南一道9号').dominant === 'zh_hans' &&
+              detectScriptProfile('臺灣臺北市信義區市府路1號3樓').dominant === 'zh_hant' &&
+              detectScriptProfile('Apt 4B, 350 Fifth Ave, New York, NY 10118, USA').dominant === 'en' &&
+              detectScriptProfile('HK 九龍 Nathan Rd 688號 Flat 12A').dominant === 'mixed';
+
+            const { train, holdout } = buildM1StarterAddressCorpus(202603);
+            const tagger = new AddressSequenceTagger({
+              expertId: 'addr_teacher_ts',
+              scriptSpecialty: 'mixed',
+              hiddenDim: 48,
+              seed: 202603,
+            });
+            tagger.train(train, { epochs: 24, batchSize: 64, learningRate: 0.015, seed: 202603 });
+
+            const t0 = performance.now();
+            const preds = holdout.map((ex) => tagger.parse(ex.text, true).tags);
+            const elapsedMs = performance.now() - t0;
+            const report = evaluateAddressPredictions(holdout, preds, elapsedMs);
+
+            // Check Viterbi legality on every predicted sequence
+            const allLegal = preds.every((seq) => {
+              if (seq.length === 0) return true;
+              if (!isLegalBioesStart(seq[0]) || !isLegalBioesEnd(seq[seq.length - 1])) return false;
+              for (let i = 0; i < seq.length - 1; i++) {
+                if (!isLegalBioesTransition(seq[i], seq[i + 1])) return false;
+              }
+              return true;
+            });
+
+            // Check immutable sequence_pseudo_labels packet
+            const seqPkt = emitSequenceKnowledgePacket({
+              teacher: tagger,
+              targetExpertId: 'addr_student_ts',
+              queryTexts: train.slice(0, 12).map((e) => e.text),
+              includeSoftProbs: true,
+            });
+            const pktOk =
+              seqPkt.knowledgeType === 'sequence_pseudo_labels' &&
+              Object.isFrozen(seqPkt) &&
+              seqPkt.checksum.length === 64 &&
+              (seqPkt.sequenceSamples?.length ?? 0) === 12;
+
+            // Sanity check Viterbi blocks illegal greedy path
+            const { probs: sampleProbs } = tagger.predictTokenProbs(holdout[0].text);
+            const viterbiOut = viterbiDecodeBioes(sampleProbs);
+            const tokCountOk = viterbiOut.length === tokenizeAddress(holdout[0].text).length;
+
+            const passed =
+              scriptsOk &&
+              allLegal &&
+              pktOk &&
+              tokCountOk &&
+              report.macroF1 > 0.88 &&
+              report.fullAddressEm > 0.75 &&
+              report.avgLatencyMs < 5.0;
+
+            return {
+              passed,
+              expected: '四语脚本识别正确，Viterbi 100% 合法，Macro-F1 > 0.88，整条 EM > 0.75，单条延迟 < 5ms',
+              actual: `Macro-F1=${(report.macroF1 * 100).toFixed(2)}%, Full-EM=${(report.fullAddressEm * 100).toFixed(2)}%, latency=${report.avgLatencyMs.toFixed(2)}ms/addr`,
+              detail: `样本=${holdout.length}条, 序列包=${seqPkt.checksum.slice(0, 12)}...`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_address_m2_gazetteer_and_zero_leakage_dataset',
+      name: '地址识别 M2：多语行政区划字典校验、四语零泄漏切分与三类投毒对抗集',
+      run: () =>
+        measureTest(
+          'test_address_m2_gazetteer_and_zero_leakage_dataset',
+          '地址识别 M2：多语行政区划字典校验、四语零泄漏切分与三类投毒对抗集',
+          '地址识别 M2',
+          () => {
+            const gaz = loadAddressGazetteer();
+            const summary = gaz.summary();
+            const postcodesOk =
+              gaz.validatePostcode('518057', '中国') &&
+              gaz.validatePostcode('110', '臺灣') &&
+              gaz.validatePostcode('10118', 'USA') &&
+              gaz.validatePostcode('10016-2401', 'US') &&
+              gaz.validatePostcode('SW1A 1AA', 'UK') &&
+              gaz.validatePostcode('M5V 2T6', 'Canada') &&
+              gaz.validatePostcode('2000', 'Australia') &&
+              !gaz.validatePostcode('9999999', 'USA');
+
+            const bilingualOk =
+              gaz.lookupBilingualRoad('彌敦道') === 'Nathan Rd' &&
+              gaz.lookupBilingualRoad('Nathan Rd') === '彌敦道';
+
+            // Hierarchy conflict & missing parent inference
+            const inferRes = gaz.verifyAdminHierarchy([
+              { slot: 'ADMIN2', start: 0, end: 3, text: '深圳市' },
+              { slot: 'ADMIN3', start: 3, end: 6, text: '南山区' },
+            ]);
+            const conflictRes = gaz.verifyAdminHierarchy([
+              { slot: 'ADMIN1', start: 0, end: 3, text: '浙江省' },
+              { slot: 'ADMIN2', start: 3, end: 6, text: '深圳市' },
+              { slot: 'POSTCODE', start: 6, end: 12, text: '310012' },
+            ]);
+            const hierarchyOk =
+              inferRes.valid &&
+              inferRes.inferredMissing.ADMIN1 === '广东省' &&
+              inferRes.inferredMissing.COUNTRY === '中国' &&
+              !conflictRes.valid &&
+              conflictRes.conflicts.length >= 2;
+
+            // Zero-leakage M2 dataset
+            const ds = buildM2AddressDataset({
+              seed: 202604,
+              trainPerScript: 60,
+              calPerScript: 20,
+              holdoutPerScript: 28,
+              gazetteer: gaz,
+            });
+
+            // Roundtrip lossless BIOES check on holdout
+            const roundtripOk = ds.independentHoldout.every((rec) => {
+              const toks = tokenizeAddress(rec.example.text);
+              const tags = spansToBioes(toks, rec.example.spans);
+              const recon = bioesToSpans(rec.example.text, toks, tags);
+              return recon.length === rec.example.spans.length;
+            });
+
+            // Poisoned sets check
+            const illegalDetected = ds.poisonedSets.illegal_bioes.every((p) =>
+              hasIllegalBioesSequence(p.poisonedTags)
+            );
+            const labelFlipChanged = ds.poisonedSets.label_flip.every(
+              (p) => p.poisonedTags.join(',') !== p.cleanTags.join(',')
+            );
+            const truncChanged = ds.poisonedSets.slot_truncation.some(
+              (p) => p.poisonedTags.join(',') !== p.cleanTags.join(',')
+            );
+
+            const passed =
+              postcodesOk &&
+              bilingualOk &&
+              hierarchyOk &&
+              ds.isolation.zeroLeakage &&
+              roundtripOk &&
+              illegalDetected &&
+              labelFlipChanged &&
+              truncChanged;
+
+            return {
+              passed,
+              expected: '多国邮编/层级校验/中英双语准确，train/cal/holdout 文本+道路+城市区县全零泄漏，三类投毒集有效',
+              actual: `zeroLeakage=${ds.isolation.zeroLeakage}, train=${ds.train.length}/cal=${ds.calibration.length}/holdout=${ds.independentHoldout.length}, conflicts=${conflictRes.conflicts.length}`,
+              detail: `字典: CN=${summary.zhHansCities}市, 港澳台=${summary.zhHantRegions}区, EN=${summary.enCities}市, 道路=${summary.totalRoads}, 双语街名=${summary.hkBilingualRoads}`,
+            };
+          }
+        ),
+    },
+    {
+      id: 'test_address_m3_specialist_sparse_joint_inference',
+      name: '地址识别 M3：三语专长专家隔离、独立校准与 MNS 0.5 稀疏门控联合推理',
+      run: () =>
+        measureTest(
+          'test_address_m3_specialist_sparse_joint_inference',
+          '地址识别 M3：三语专长专家隔离、独立校准与 MNS 0.5 稀疏门控联合推理',
+          '地址识别 M3',
+          () => {
+            const ds = buildM2AddressDataset({
+              seed: 202604,
+              trainPerScript: 48,
+              calPerScript: 16,
+              holdoutPerScript: 24,
+            });
+            const scripts = ['zh_hans', 'zh_hant', 'en', 'mixed'] as const;
+            const experts = scripts.map((sc, idx) => {
+              const t = new AddressSequenceTagger({
+                expertId: `expert_${sc}_ts`,
+                scriptSpecialty: sc,
+                hiddenDim: 40,
+                seed: 202604 + idx * 17,
+              });
+              t.train(
+                ds.train.filter((r) => r.example.script === sc).map((r) => r.example),
+                { epochs: 22, batchSize: 32, learningRate: 0.015, seed: 202604 + idx * 17 }
+              );
+              return t;
+            });
+
+            // Single mixed baseline on same training data
+            const singleMixed = new AddressSequenceTagger({
+              expertId: 'single_mixed_ts',
+              scriptSpecialty: 'mixed',
+              hiddenDim: 40,
+              seed: 202604,
+            });
+            singleMixed.train(
+              ds.train.map((r) => r.example),
+              { epochs: 22, batchSize: 64, learningRate: 0.015, seed: 202604 }
+            );
+            const singlePreds = ds.independentHoldout.map(
+              (r) => singleMixed.parse(r.example.text, true).tags
+            );
+            const singleEval = evaluateM2ByGroup(ds.independentHoldout, singlePreds).overall;
+
+            const engine = new AddressMultiExpertEngine({ experts });
+            const cal = engine.calibrate(ds.calibration);
+            const report = engine.evaluateAllStrategies(ds.independentHoldout, true);
+            const top1 = report.strategies.top1_gating;
+            const top2 = report.strategies.top2_gating;
+            const soft = report.strategies.soft_gating;
+
+            // Check sparse call savings vs full soft gating
+            const sparseCallsOk =
+              top1.avgExpertCalls === 1.0 &&
+              top2.avgExpertCalls < 1.5 &&
+              top2.avgExpertCalls < soft.avgExpertCalls;
+
+            const beatsSingle =
+              top2.overall.macroF1 > singleEval.macroF1 &&
+              top2.overall.fullAddressEm > singleEval.fullAddressEm &&
+              top2.collaborationGainMacroF1 > 0.2;
+
+            const latencyOk = top2.avgLatencyMs < 5.0;
+            const passed = ds.isolation.zeroLeakage && cal.calibrationSize > 0 && sparseCallsOk && beatsSingle && latencyOk;
+
+            return {
+              passed,
+              expected: '稀疏 Top-1/Top-2 调用数 < 1.5，Macro-F1 与 Full-EM 显著优于单一混合基线，延迟 < 5ms',
+              actual: `single=${(singleEval.macroF1 * 100).toFixed(2)}%/${(singleEval.fullAddressEm * 100).toFixed(2)}% -> M3 top2=${(top2.overall.macroF1 * 100).toFixed(2)}%/${(top2.overall.fullAddressEm * 100).toFixed(2)}% (calls=${top2.avgExpertCalls.toFixed(2)}, lat=${top2.avgLatencyMs.toFixed(2)}ms)`,
+              detail: `bestSingleSpec=${report.bestSingleExpertId}(${(report.bestSingleMacroF1 * 100).toFixed(1)}%), 协作净增益=+${(top2.collaborationGainMacroF1 * 100).toFixed(1)}pp, T=${cal.gatingTemperature}`,
             };
           }
         ),

@@ -380,3 +380,316 @@ class CpuMlp:
             )
 
         return curve
+
+    # ------------------------------------------------------------------
+    # M1 Multi-Class Softmax / Cross-Entropy Support (for Sequence NER)
+    # ------------------------------------------------------------------
+
+    def predict_logits(self, x: Sequence[float]) -> List[float]:
+        cur: List[float] = [float(v) for v in x]
+        num_layers = len(self.weights)
+        for l in range(num_layers):
+            w_layer = self.weights[l]
+            b_layer = self.biases[l]
+            is_out = l == num_layers - 1
+            nxt: List[float] = []
+            for o, w_row in enumerate(w_layer):
+                s = b_layer[o]
+                for i, val in enumerate(cur):
+                    s += w_row[i] * val
+                nxt.append(s if is_out else math.tanh(s))
+            cur = nxt
+        return cur
+
+    @staticmethod
+    def _softmax_vec(logits: Sequence[float]) -> List[float]:
+        max_v = max(logits)
+        exps = [math.exp(v - max_v) for v in logits]
+        denom = max(1e-12, sum(exps))
+        return [e / denom for e in exps]
+
+    def predict_proba(self, x: Sequence[float]) -> List[float]:
+        return self._softmax_vec(self.predict_logits(x))
+
+    def predict_proba_batch(self, inputs: Sequence[Sequence[float]]) -> List[List[float]]:
+        if not inputs:
+            return []
+        if HAS_NUMPY:
+            cur = np.asarray(inputs, dtype=np.float64)
+            num_layers = len(self.weights)
+            for l in range(num_layers):
+                w = np.asarray(self.weights[l], dtype=np.float64)
+                b = np.asarray(self.biases[l], dtype=np.float64)
+                z = cur @ w.T + b
+                cur = z if l == num_layers - 1 else np.tanh(z)
+            shifted = cur - np.max(cur, axis=1, keepdims=True)
+            exps = np.exp(shifted)
+            probs = exps / np.maximum(1e-12, np.sum(exps, axis=1, keepdims=True))
+            return probs.tolist()
+        return [self.predict_proba(pt) for pt in inputs]
+
+    def fit_classification(
+        self,
+        inputs: Sequence[Sequence[float]],
+        targets: Sequence[object],
+        *,
+        epochs: int = 40,
+        batch_size: int = 64,
+        learning_rate: float = 0.012,
+        seed: int = 1001,
+        lr_decay: str = "cosine",
+        on_evaluate_epoch: Optional[Callable[[int, float], Optional[Dict[str, float]]]] = None,
+    ) -> List[EpochMetric]:
+        """
+        Trains multi-class MLP with Softmax + Cross-Entropy loss.
+        `targets` accepts either hard integer class IDs `int` (one-hot encoded)
+        or soft probability distributions `Sequence[float]` (for sequence distillation).
+        """
+        if not inputs:
+            return []
+        num_classes = self.layer_sizes[-1]
+        n = len(inputs)
+        soft_targets: List[List[float]] = []
+        for t in targets:
+            if isinstance(t, (int,)):
+                vec = [0.0] * num_classes
+                vec[int(t)] = 1.0
+                soft_targets.append(vec)
+            else:
+                soft_targets.append([float(v) for v in t])  # type: ignore[union-attr]
+
+        if HAS_NUMPY:
+            return self._fit_classification_numpy(
+                inputs,
+                soft_targets,
+                epochs=epochs,
+                batch_size=batch_size,
+                learning_rate=learning_rate,
+                seed=seed,
+                lr_decay=lr_decay,
+                on_evaluate_epoch=on_evaluate_epoch,
+            )
+        return self._fit_classification_pure_python(
+            inputs,
+            soft_targets,
+            epochs=epochs,
+            batch_size=batch_size,
+            learning_rate=learning_rate,
+            seed=seed,
+            lr_decay=lr_decay,
+            on_evaluate_epoch=on_evaluate_epoch,
+        )
+
+    def _fit_classification_numpy(
+        self,
+        inputs: Sequence[Sequence[float]],
+        soft_targets: List[List[float]],
+        *,
+        epochs: int,
+        batch_size: int,
+        learning_rate: float,
+        seed: int,
+        lr_decay: str,
+        on_evaluate_epoch: Optional[Callable[[int, float], Optional[Dict[str, float]]]],
+    ) -> List[EpochMetric]:
+        x_all = np.asarray(inputs, dtype=np.float64)
+        y_all = np.asarray(soft_targets, dtype=np.float64)
+        n = x_all.shape[0]
+        bs = min(batch_size, n)
+        rng = random.Random(seed)
+        indices = list(range(n))
+
+        num_layers = len(self.weights)
+        w_np = [np.asarray(w, dtype=np.float64) for w in self.weights]
+        b_np = [np.asarray(b, dtype=np.float64) for b in self.biases]
+        mw_np = [np.asarray(mw, dtype=np.float64) for mw in self.m_w]
+        vw_np = [np.asarray(vw, dtype=np.float64) for vw in self.v_w]
+        mb_np = [np.asarray(mb, dtype=np.float64) for mb in self.m_b]
+        vb_np = [np.asarray(vb, dtype=np.float64) for vb in self.v_b]
+
+        beta1, beta2, eps = 0.9, 0.999, 1e-8
+        min_lr = learning_rate * 0.12
+        curve: List[EpochMetric] = []
+
+        for epoch in range(1, epochs + 1):
+            if lr_decay == "cosine" and epochs > 1:
+                current_lr = min_lr + 0.5 * (learning_rate - min_lr) * (
+                    1.0 + math.cos(math.pi * (epoch - 1) / (epochs - 1))
+                )
+            else:
+                current_lr = learning_rate
+
+            rng.shuffle(indices)
+            epoch_loss_sum = 0.0
+
+            for start in range(0, n, bs):
+                batch_idx = indices[start : start + bs]
+                xb = x_all[batch_idx]
+                yb = y_all[batch_idx]
+                cur_bs = xb.shape[0]
+
+                activations = [xb]
+                cur = xb
+                for l in range(num_layers):
+                    z = cur @ w_np[l].T + b_np[l]
+                    cur = z if l == num_layers - 1 else np.tanh(z)
+                    activations.append(cur)
+
+                shifted = cur - np.max(cur, axis=1, keepdims=True)
+                exps = np.exp(shifted)
+                probs = exps / np.maximum(1e-12, np.sum(exps, axis=1, keepdims=True))
+                epoch_loss_sum += float(-np.sum(yb * np.log(np.maximum(1e-12, probs))))
+
+                delta = (probs - yb) / cur_bs
+                self.adam_step += 1
+                bc1 = 1.0 - (beta1 ** self.adam_step)
+                bc2 = 1.0 - (beta2 ** self.adam_step)
+
+                for l in range(num_layers - 1, -1, -1):
+                    gw = delta.T @ activations[l]
+                    gb = np.sum(delta, axis=0)
+
+                    if l > 0:
+                        delta = (delta @ w_np[l]) * (1.0 - activations[l] ** 2)
+
+                    mw_np[l] = beta1 * mw_np[l] + (1.0 - beta1) * gw
+                    vw_np[l] = beta2 * vw_np[l] + (1.0 - beta2) * (gw * gw)
+                    w_np[l] -= current_lr * (mw_np[l] / bc1) / (np.sqrt(vw_np[l] / bc2) + eps)
+
+                    mb_np[l] = beta1 * mb_np[l] + (1.0 - beta1) * gb
+                    vb_np[l] = beta2 * vb_np[l] + (1.0 - beta2) * (gb * gb)
+                    b_np[l] -= current_lr * (mb_np[l] / bc1) / (np.sqrt(vb_np[l] / bc2) + eps)
+
+            self.weights = [arr.tolist() for arr in w_np]
+            self.biases = [arr.tolist() for arr in b_np]
+            self.m_w = [arr.tolist() for arr in mw_np]
+            self.v_w = [arr.tolist() for arr in vw_np]
+            self.m_b = [arr.tolist() for arr in mb_np]
+            self.v_b = [arr.tolist() for arr in vb_np]
+
+            train_loss = epoch_loss_sum / n
+            extra = on_evaluate_epoch(epoch, train_loss) if on_evaluate_epoch else None
+            curve.append(
+                EpochMetric(
+                    epoch=epoch,
+                    train_loss=train_loss,
+                    new_task_mse=extra.get("new_task_mse") if extra else None,
+                    old_task_mse=extra.get("old_task_mse") if extra else None,
+                )
+            )
+        return curve
+
+    def _fit_classification_pure_python(
+        self,
+        inputs: Sequence[Sequence[float]],
+        soft_targets: List[List[float]],
+        *,
+        epochs: int,
+        batch_size: int,
+        learning_rate: float,
+        seed: int,
+        lr_decay: str,
+        on_evaluate_epoch: Optional[Callable[[int, float], Optional[Dict[str, float]]]],
+    ) -> List[EpochMetric]:
+        rng = random.Random(seed)
+        n = len(inputs)
+        bs = min(batch_size, n)
+        indices = list(range(n))
+        num_layers = len(self.weights)
+        beta1, beta2, eps = 0.9, 0.999, 1e-8
+        min_lr = learning_rate * 0.12
+        curve: List[EpochMetric] = []
+
+        for epoch in range(1, epochs + 1):
+            current_lr = (
+                min_lr + 0.5 * (learning_rate - min_lr) * (1.0 + math.cos(math.pi * (epoch - 1) / (epochs - 1)))
+                if (lr_decay == "cosine" and epochs > 1)
+                else learning_rate
+            )
+            rng.shuffle(indices)
+            epoch_loss_sum = 0.0
+
+            for start in range(0, n, bs):
+                batch_idx = indices[start : start + bs]
+                cur_bs = len(batch_idx)
+                grad_w = [[[0.0 for _ in row] for row in layer] for layer in self.weights]
+                grad_b = [[0.0 for _ in layer] for layer in self.biases]
+
+                for idx in batch_idx:
+                    activations: List[List[float]] = [[float(v) for v in inputs[idx]]]
+                    cur = activations[0]
+                    for l in range(num_layers):
+                        w_l = self.weights[l]
+                        b_l = self.biases[l]
+                        is_out = l == num_layers - 1
+                        nxt = [0.0] * len(w_l)
+                        for o, w_row in enumerate(w_l):
+                            total = b_l[o]
+                            for i, a_val in enumerate(cur):
+                                total += w_row[i] * a_val
+                            nxt[o] = total if is_out else math.tanh(total)
+                        activations.append(nxt)
+                        cur = nxt
+
+                    probs = self._softmax_vec(cur)
+                    y_vec = soft_targets[idx]
+                    for c_i, p_c in enumerate(probs):
+                        if y_vec[c_i] > 0:
+                            epoch_loss_sum += -y_vec[c_i] * math.log(max(1e-12, p_c))
+
+                    deltas: List[List[float]] = [[0.0] * len(b) for b in self.biases]
+                    deltas[-1] = [probs[c_i] - y_vec[c_i] for c_i in range(len(probs))]
+
+                    for l in range(num_layers - 2, -1, -1):
+                        next_w = self.weights[l + 1]
+                        next_d = deltas[l + 1]
+                        act = activations[l + 1]
+                        cur_d = deltas[l]
+                        for o in range(len(cur_d)):
+                            back = 0.0
+                            for k in range(len(next_d)):
+                                back += next_w[k][o] * next_d[k]
+                            cur_d[o] = back * (1.0 - act[o] * act[o])
+
+                    for l in range(num_layers):
+                        prev_act = activations[l]
+                        cur_d = deltas[l]
+                        gw_l = grad_w[l]
+                        gb_l = grad_b[l]
+                        for o, d in enumerate(cur_d):
+                            gb_l[o] += d
+                            gw_row = gw_l[o]
+                            for i, a_i in enumerate(prev_act):
+                                gw_row[i] += d * a_i
+
+                self.adam_step += 1
+                bc1 = 1.0 - (beta1 ** self.adam_step)
+                bc2 = 1.0 - (beta2 ** self.adam_step)
+                inv_bs = 1.0 / cur_bs
+                for l in range(num_layers):
+                    for o in range(len(self.weights[l])):
+                        gb = grad_b[l][o] * inv_bs
+                        self.m_b[l][o] = beta1 * self.m_b[l][o] + (1.0 - beta1) * gb
+                        self.v_b[l][o] = beta2 * self.v_b[l][o] + (1.0 - beta2) * gb * gb
+                        self.biases[l][o] -= current_lr * (self.m_b[l][o] / bc1) / (math.sqrt(self.v_b[l][o] / bc2) + eps)
+                        w_row = self.weights[l][o]
+                        mw_row = self.m_w[l][o]
+                        vw_row = self.v_w[l][o]
+                        gw_row = grad_w[l][o]
+                        for i in range(len(w_row)):
+                            gw = gw_row[i] * inv_bs
+                            mw_row[i] = beta1 * mw_row[i] + (1.0 - beta1) * gw
+                            vw_row[i] = beta2 * vw_row[i] + (1.0 - beta2) * gw * gw
+                            w_row[i] -= current_lr * (mw_row[i] / bc1) / (math.sqrt(vw_row[i] / bc2) + eps)
+
+            train_loss = epoch_loss_sum / n
+            extra = on_evaluate_epoch(epoch, train_loss) if on_evaluate_epoch else None
+            curve.append(
+                EpochMetric(
+                    epoch=epoch,
+                    train_loss=train_loss,
+                    new_task_mse=extra.get("new_task_mse") if extra else None,
+                    old_task_mse=extra.get("old_task_mse") if extra else None,
+                )
+            )
+        return curve

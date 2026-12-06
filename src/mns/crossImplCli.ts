@@ -1,4 +1,15 @@
 import fs from 'node:fs';
+import {
+  AddressCalibrationState,
+  AddressInferenceStrategy,
+  AddressMultiExpertEngine,
+} from './addressEnsemble';
+import { loadAddressGazetteer } from './addressGazetteer';
+import { AddressSpan, ScriptLabel } from './addressSchema';
+import {
+  AddressSequenceTagger,
+  extractAddressTokenFeatures,
+} from './addressTagger';
 import { computePacketChecksum } from './crypto';
 import { ExpertNetwork } from './expert';
 import { KnowledgePacket, ModelSnapshot, Sample, TaskId } from './types';
@@ -16,9 +27,37 @@ interface SnapshotParityInput {
   samples: Sample[];
 }
 
+interface AddressParityInput {
+  snapshot: ModelSnapshot;
+  texts: string[];
+}
+
+interface GazetteerParityInput {
+  postcodes: Array<{ postcode: string; countryHint?: string | null }>;
+  bilingualRoads: string[];
+  hierarchyCases: Array<{
+    caseId: string;
+    spans: AddressSpan[];
+  }>;
+}
+
+interface EnsembleParityInput {
+  experts: Array<{
+    expertId: string;
+    scriptSpecialty: ScriptLabel;
+    snapshot: ModelSnapshot;
+  }>;
+  calibration: AddressCalibrationState;
+  strategies: AddressInferenceStrategy[];
+  texts: string[];
+}
+
 interface CrossImplPayload {
-  packetCases: PacketCaseInput[];
+  packetCases?: PacketCaseInput[];
   snapshotParity?: SnapshotParityInput;
+  addressParity?: AddressParityInput;
+  gazetteerParity?: GazetteerParityInput;
+  ensembleParity?: EnsembleParityInput;
 }
 
 function main(): void {
@@ -31,7 +70,7 @@ function main(): void {
     return v;
   });
 
-  const packetResults = payload.packetCases.map((item) => {
+  const packetResults = (payload.packetCases ?? []).map((item) => {
     const expert = new ExpertNetwork({
       expertId: item.targetExpertId,
       role: 'student_relay',
@@ -101,10 +140,131 @@ function main(): void {
     snapshotResult = { predictions, mse };
   }
 
+  let addressResult: Array<{
+    text: string;
+    tokens: string[];
+    firstTokenFeatures: number[];
+    probs: number[][];
+    tags: string[];
+    spans: Array<{ slot: string; start: number; end: number; text: string }>;
+  }> | null = null;
+
+  if (payload.addressParity) {
+    const hiddenDim = payload.addressParity.snapshot.weights[0].length;
+    const tagger = new AddressSequenceTagger({ hiddenDim, seed: 1 });
+    tagger.restoreSnapshot(payload.addressParity.snapshot);
+    addressResult = payload.addressParity.texts.map((text) => {
+      const { tokens, probs } = tagger.predictTokenProbs(text);
+      const parsed = tagger.parse(text, true);
+      return {
+        text,
+        tokens: tokens.map((t) => t.text),
+        firstTokenFeatures: tokens.length > 0 ? extractAddressTokenFeatures(tokens, 0) : [],
+        probs,
+        tags: parsed.tags,
+        spans: parsed.spans.map((sp) => ({
+          slot: sp.slot,
+          start: sp.start,
+          end: sp.end,
+          text: sp.text,
+        })),
+      };
+    });
+  }
+
+  let gazetteerResult: {
+    version: string;
+    summary: ReturnType<ReturnType<typeof loadAddressGazetteer>['summary']>;
+    postcodeResults: boolean[];
+    bilingualResults: Array<string | null>;
+    hierarchyResults: Array<{
+      caseId: string;
+      valid: boolean;
+      conflictCount: number;
+      inferredMissing: Record<string, string>;
+      normalizedSlots: Record<string, string>;
+    }>;
+  } | null = null;
+
+  if (payload.gazetteerParity) {
+    const gaz = loadAddressGazetteer();
+    gazetteerResult = {
+      version: gaz.version,
+      summary: gaz.summary(),
+      postcodeResults: payload.gazetteerParity.postcodes.map((p) =>
+        gaz.validatePostcode(p.postcode, p.countryHint)
+      ),
+      bilingualResults: payload.gazetteerParity.bilingualRoads.map((r) =>
+        gaz.lookupBilingualRoad(r)
+      ),
+      hierarchyResults: payload.gazetteerParity.hierarchyCases.map((hc) => {
+        const res = gaz.verifyAdminHierarchy(hc.spans);
+        return {
+          caseId: hc.caseId,
+          valid: res.valid,
+          conflictCount: res.conflicts.length,
+          inferredMissing: res.inferredMissing as Record<string, string>,
+          normalizedSlots: res.normalizedSlots as Record<string, string>,
+        };
+      }),
+    };
+  }
+
+  let ensembleResult: Record<
+    string,
+    Array<{
+      text: string;
+      selectedExperts: string[];
+      expertCalls: number;
+      tags: string[];
+      spans: Array<{ slot: string; start: number; end: number; text: string }>;
+    }>
+  > | null = null;
+
+  if (payload.ensembleParity) {
+    const taggers = payload.ensembleParity.experts.map((e) => {
+      const hiddenDim = e.snapshot.weights[0].length;
+      const t = new AddressSequenceTagger({
+        expertId: e.expertId,
+        scriptSpecialty: e.scriptSpecialty,
+        hiddenDim,
+        seed: 1,
+      });
+      t.restoreSnapshot(e.snapshot);
+      return t;
+    });
+    const engine = new AddressMultiExpertEngine({
+      experts: taggers,
+      sparseTop1Threshold: payload.ensembleParity.calibration.sparseTop1Threshold,
+    });
+    engine.loadCalibration(payload.ensembleParity.calibration);
+    ensembleResult = {};
+    for (const strat of payload.ensembleParity.strategies) {
+      ensembleResult[strat] = payload.ensembleParity.texts.map((text) => {
+        const res = engine.predict(text, strat, true);
+        return {
+          text,
+          selectedExperts: res.selectedExperts,
+          expertCalls: res.expertCalls,
+          tags: res.tags,
+          spans: res.spans.map((sp) => ({
+            slot: sp.slot,
+            start: sp.start,
+            end: sp.end,
+            text: sp.text,
+          })),
+        };
+      });
+    }
+  }
+
   process.stdout.write(
     JSON.stringify({
       packetResults,
       snapshotResult,
+      addressResult,
+      gazetteerResult,
+      ensembleResult,
     })
   );
 }

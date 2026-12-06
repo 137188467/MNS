@@ -11,6 +11,7 @@ from .types import (
     ReasoningStep,
     ReasoningTrace,
     Sample,
+    SequenceKnowledgeSample,
 )
 
 _QUANT_8 = Decimal("0.00000001")
@@ -46,6 +47,7 @@ def compute_packet_checksum(
     visited_experts: Sequence[str],
     samples: Sequence[Sample],
     reasoning_traces: Optional[Sequence[ReasoningTrace]] = None,
+    sequence_samples: Optional[Sequence[SequenceKnowledgeSample]] = None,
 ) -> str:
     """
     Computes deterministic SHA-256 checksum over canonical KnowledgePacket payload.
@@ -91,6 +93,15 @@ def compute_packet_checksum(
                 ],
             }
             for tr in reasoning_traces
+        ]
+    if sequence_samples is not None:
+        payload["sequenceSamples"] = [
+            {
+                "text": seq.text,
+                "tokens": list(seq.tokens),
+                "tokenTags": list(seq.token_tags),
+            }
+            for seq in sequence_samples
         ]
     canonical = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

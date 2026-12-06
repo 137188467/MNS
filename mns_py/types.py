@@ -51,6 +51,24 @@ class ProvenanceEntry:
 
 
 @dataclass(frozen=True)
+class SequenceKnowledgeSample:
+    text: str
+    tokens: Tuple[str, ...]
+    token_tags: Tuple[str, ...]
+    token_probs: Optional[Tuple[Tuple[float, ...], ...]] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tokens", tuple(self.tokens))
+        object.__setattr__(self, "token_tags", tuple(self.token_tags))
+        if self.token_probs is not None:
+            object.__setattr__(
+                self,
+                "token_probs",
+                tuple(tuple(float(v) for v in row) for row in self.token_probs),
+            )
+
+
+@dataclass(frozen=True)
 class KnowledgePacket:
     packet_id: str
     source_expert_id: str
@@ -58,8 +76,13 @@ class KnowledgePacket:
     model_version: str
     parent_knowledge_id: Optional[str]
     provenance_chain: Tuple[ProvenanceEntry, ...]
-    knowledge_type: Literal["pseudo_labels", "supervised_samples", "reasoning_trace"]
-    task_label: TaskId
+    knowledge_type: Literal[
+        "pseudo_labels",
+        "supervised_samples",
+        "reasoning_trace",
+        "sequence_pseudo_labels",
+    ]
+    task_label: str
     created_at: str
     hop_count: int
     max_hops: int
@@ -67,6 +90,7 @@ class KnowledgePacket:
     samples: Tuple[Sample, ...]
     checksum: str
     reasoning_traces: Optional[Tuple[ReasoningTrace, ...]] = None
+    sequence_samples: Optional[Tuple[SequenceKnowledgeSample, ...]] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provenance_chain", tuple(self.provenance_chain))
@@ -74,6 +98,8 @@ class KnowledgePacket:
         object.__setattr__(self, "samples", tuple(self.samples))
         if self.reasoning_traces is not None:
             object.__setattr__(self, "reasoning_traces", tuple(self.reasoning_traces))
+        if self.sequence_samples is not None:
+            object.__setattr__(self, "sequence_samples", tuple(self.sequence_samples))
 
 
 @dataclass

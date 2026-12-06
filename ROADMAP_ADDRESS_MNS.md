@@ -21,8 +21,8 @@
 
 ## 二、分阶段实施总计划列表（M0 → M6）
 
-### 阶段 M0：统一地址契约、序列标注协议与评测体系
-- [ ] **固化跨语种地址输出契约（`AddressContract`）**：定义统一 10 槽位标准：
+### 阶段 M0：统一地址契约、序列标注协议与评测体系（已完成）
+- [x] **固化跨语种地址输出契约（`AddressContract`）**：定义统一 10 槽位标准（`mns_py/address_schema.py` & `src/mns/addressSchema.ts`）：
   - `COUNTRY`（国家/地区）
   - `ADMIN1`（省 / 州 / 直辖市 / 特别行政区）
   - `ADMIN2`（市 / 郡 / 县级市）
@@ -33,32 +33,34 @@
   - `UNIT`（楼栋 / 单元 / 室 / 座 / Apt / Suite / Flat）
   - `POSTCODE`（邮编 / ZIP / Postcode）
   - `POI_NOISE`（地标 / 建筑物名 / 收件人 / 电话 / 备注噪声）
-- [ ] **统一多语种 Tokenizer 与 BIOES 标注协议**：中文字级 + 英文/数字词元级统一切分与 `B-/I-/E-/S-/O` 标签编解码（无损还原原始字符偏移）。
-- [ ] **评测 KPI 模块**：实现 Token 准确率、字段级 Precision / Recall / Macro-F1、整条地址完全匹配率（Full-Address EM）与单条推理延迟统计。
+- [x] **统一多语种 Tokenizer 与 BIOES 标注协议**：中文字级 + 英文/数字词元级统一切分与 `B-/I-/E-/S-/O`（41 类）标签编解码（无损还原原始字符偏移）。
+- [x] **评测 KPI 模块**：实现 Token 准确率、字段级 Precision / Recall / Macro-F1、整条地址完全匹配率（Full-Address EM）与单条推理延迟统计。
 
-### 阶段 M1：神经网络内核升级——从标量回归到轻量 CPU 序列标注（Core v2）
-- [ ] **扩展 `CpuMlp` 支持多分类输出（Python + TypeScript 双端同步）**：
-  - 支持输出维度 `output_dim >= 1`（`output_dim = 1` 回归 MSE 保持 100% 向后兼容；`output_dim > 1` 启用数值稳定 `Softmax + Cross-Entropy`）；
+### 阶段 M1：神经网络内核升级——从标量回归到轻量 CPU 序列标注（Core v2，已完成）
+- [x] **扩展 `CpuMlp` 支持多分类输出（Python + TypeScript 双端同步）**：
+  - 支持输出维度 `output_dim >= 1`（`output_dim = 1` 回归 MSE 保持 100% 向后兼容；`output_dim > 1` 启用数值稳定 `Softmax + Cross-Entropy`，支持硬标签与软概率分布蒸馏）；
   - 保留 `clone()` Copy-on-Write 副本训练与快照位级一致。
-- [ ] **轻量 CPU 序列标注模型（`SequenceTagger`）**：
-  - 构造低维稠密上下文特征（字符/词元 Hash Bucket + 滑动窗口 `[-2, -1, 0, +1, +2]` + 脚本/数字/标点/简繁/地址关键词与后缀指示特征）；
-  - 接入多分类 `CpuMlp` 输出逐位置标签概率分布；
-  - 内置 **轻量 Viterbi 合法转移解码器**，强制消除非法 BIOES 转移（如 `O -> I-ROAD`、`B-CITY -> E-ROAD`）。
-- [ ] **扩展 `KnowledgePacket` 协议**：支持 `knowledge_type = "sequence_pseudo_labels"`，兼容不可变冻结与规范 SHA-256 校验。
+- [x] **轻量 CPU 序列标注模型（`AddressSequenceTagger`）**：
+  - 构造 96 维跨语言完全一致的 FNV-1a Hash + 滑动窗口上下文 + 脚本/多语地址关键词特征（`mns_py/address_tagger.py` & `src/mns/addressTagger.ts`）；
+  - 接入多分类 `CpuMlp` 输出逐位置 41 类标签概率分布；
+  - 内置 **约束 Viterbi 合法转移解码器**，100% 消除非法 BIOES 转移。
+- [x] **扩展 `KnowledgePacket` 协议**：支持 `knowledge_type = "sequence_pseudo_labels"`（含不可变冻结、规范 SHA-256 校验与软概率蒸馏），并通过 Python↔TypeScript 共享快照前向完全一致性验证（`< 1e-12`）。
 
-### 阶段 M2：简 / 繁 / 英 + 混合地址数据集与行政区划知识库
-- [ ] **行政区划与邮编字典（Gazetteer）**：覆盖中国大陆（省市区街道）、台湾（縣市區鄉鎮路/段/巷/弄）、香港/澳门（港九新界/屋邨/中英街名对照）及英语国家（美/英/加/澳州缩写与邮编规则）。
-- [ ] **四类结构化语料与零泄漏切分**：
-  1. 简体中文（标准、简称、缺省省市、无空格长串、错别字）；
+### 阶段 M2：简 / 繁 / 英 + 混合地址数据集与行政区划知识库（已完成）
+- [x] **行政区划与邮编字典（Gazetteer）**：共享数据源 [data/address_gazetteer.json](data/address_gazetteer.json) 与双端查询校验器（`mns_py/address_gazetteer.py` & `src/mns/addressGazetteer.ts`），覆盖中国大陆（13 市 27 区）、台湾/香港/澳门（12 区域 22 区、屋邨/堂区与 11 组香港中英双语街名对照）及英语国家（美/英/加/澳 15 城市、州缩写与 8 国邮编规则），支持行政层级冲突检测、缺省上级推断与缩写归一化。
+- [x] **四类结构化语料与零泄漏切分**（`mns_py/address_dataset.py` & `src/mns/addressDataset.ts`）：
+  1. 简体中文（标准、简称/缺省省市、无空格长串含噪、错别字）；
   2. 繁体中文（台湾段/巷/弄/號/樓、香港邨/苑/座/室、澳门堂区）；
-  3. 英文地址（反向层级、`St./Ave./Rd./Blvd./Apt./Ste.` 缩写、缺逗号、大小写混杂）；
-  4. 跨境混合与含噪地址（中英/繁简混写、含收件人/电话/括号备注）。
-- [ ] **严格按城市/道路/模板隔离**：独立 `train / calibration / independent_holdout` + 对抗投毒标注集。
+  3. 英文地址（美式 ZIP+4、英式字母邮编、加/澳缩写、缺逗号大小写混杂含噪）；
+  4. 跨境混合与含噪地址（香港双语、内地涉外写字楼、台湾中英、繁简混写 + 收件人/电话/括号备注）。
+- [x] **严格按城市/区县 + 道路 + 文本三层隔离**：独立 `train / calibration / independent_holdout` 零泄漏校验（0 文本/0 道路/0 城市区县重叠）+ 3 类对抗投毒标注集（`label_flip`、`illegal_bioes`、`slot_truncation`），并测得 M1 单模型在严格未见城市留出集上的诚实基线（`Macro-F1 86.81%` / `Full-EM 51.79%`）。
 
-### 阶段 M3：三语专长专家训练与 MNS 0.5 稀疏联合推理
-- [ ] 训练参数隔离专长专家：`expert_zh_hans`、`expert_zh_hant`、`expert_en`（及可选 `expert_noise_filter`）。
-- [ ] 将 `MultiExpertInferenceEngine` 适配至地址序列任务：单语走 `top1_gating`（低延迟），混写走 `top2_gating` / `soft_gating`（逐位置概率融合）。
-- [ ] 多种子基准对照：单一混合模型 vs 三专家 Top-1 / Top-2 联合推理（对比字段 F1、整条 EM、单语防退化与单条延迟）。
+### 阶段 M3：三语专长专家训练与 MNS 0.5 稀疏联合推理（已完成）
+- [x] 训练参数隔离专长专家：`expert_zh_hans`、`expert_zh_hant`、`expert_en` 及可选跨语桥接专家 `expert_mixed`（均满足统一 `AddressContract` 校验）。
+- [x] 将 `MultiExpertInferenceEngine` 适配至地址序列任务（`mns_py/address_ensemble.py` & `src/mns/addressEnsemble.ts`）：独立 `calibration` 集自动校准语种损失矩阵、门控温度 `T` 与逐词元融合权重 `token_alpha`；单语走 `top1_gating`（1 次调用，低延迟防干扰），混写走 `top2_gating` / `soft_gating`（逐位置概率融合 + Viterbi 解码），并通过 Python↔TypeScript 四策略共享快照 100% 一致性验证。
+- [x] 多种子基准对照（`mns_py/benchmark_address_m3.py`，3 种子 × 严格未见城市/道路留出集）：
+  - 3 专家零样本混写协作：`top2_gating` 相对 `top1_gating` 在 `mixed` 上提升 `+19.89 pp`（`52.20% → 72.09%`），平均仅 `1.14` 次专家调用；
+  - 4 专家稀疏联合推理：`mns_4exp_top2_gating` 达 **`91.17 ± 0.31%` Macro-F1 / `65.28 ± 1.91%` Full-EM**（`1.14` 次调用、`2.45 ms/addr`），`soft_gating` 达 **`91.62%` / `67.66%`**，全面超越 `single_mixed_h64`（`89.20% / 61.71%`）与双倍宽度 `single_mixed_h128`（`89.97% / 62.70%`），且单语 `zh_hans`（`98.62%`）、`en`（`90.83%`）显著免于跨语干扰。
 
 ### 阶段 M4：地址解析 4 步结构化思维链（CoT `ChainExecutor` 落地）
 - [ ] **Step 1（规范化与去噪）**：全半角规整、语种构成识别、剥离电话/姓名/快递备注。

@@ -33,6 +33,13 @@ export type RejectionCode =
   | 'INVALID_PROVENANCE'
   | 'INVALID_REASONING_TRACE';
 
+export interface SequenceKnowledgeSample {
+  readonly text: string;
+  readonly tokens: readonly string[];
+  readonly tokenTags: readonly string[];
+  readonly tokenProbs?: ReadonlyArray<readonly number[]>;
+}
+
 export interface KnowledgePacket {
   readonly packetId: string;
   readonly sourceExpertId: string;
@@ -40,8 +47,12 @@ export interface KnowledgePacket {
   readonly modelVersion: string;
   readonly parentKnowledgeId: string | null;
   readonly provenanceChain: readonly ProvenanceEntry[];
-  readonly knowledgeType: 'pseudo_labels' | 'supervised_samples' | 'reasoning_trace';
-  readonly taskLabel: TaskId;
+  readonly knowledgeType:
+    | 'pseudo_labels'
+    | 'supervised_samples'
+    | 'reasoning_trace'
+    | 'sequence_pseudo_labels';
+  readonly taskLabel: TaskId | string;
   readonly createdAt: string;
   readonly hopCount: number;
   readonly maxHops: number;
@@ -49,6 +60,7 @@ export interface KnowledgePacket {
   readonly samples: readonly Sample[];
   readonly checksum: string;
   readonly reasoningTraces?: readonly ReasoningTrace[];
+  readonly sequenceSamples?: readonly SequenceKnowledgeSample[];
 }
 
 export interface ValidationCheck {
@@ -96,7 +108,7 @@ export interface TransferReport {
   parentKnowledgeId: string | null;
   sourceExpertId: string;
   targetExpertId: string;
-  taskLabel: TaskId;
+  taskLabel: TaskId | string;
   hopCount: number;
   maxHops: number;
   provenanceChain: readonly ProvenanceEntry[];

@@ -71,6 +71,12 @@ python -m mns_py.benchmark_cot
 python -m mns_py.benchmark_cot_phase3
 ```
 
+运行简/繁/英地址识别 M3 多种子稀疏联合推理基准：
+
+```bash
+python -m mns_py.benchmark_address_m3
+```
+
 支持的任务标签为 `multiply`、`quadratic_mix` 和 `sin_cos_wave`。可用 `--help` 查看训练轮数、随机种子、学习率调度和产物目录等选项。默认实验产物写入 `artifacts/`。
 
 ## 检查与测试
@@ -79,16 +85,16 @@ python -m mns_py.benchmark_cot_phase3
 npm test
 npm run lint
 npm run build
-python -m pytest -v mns_py/test_mns.py mns_py/test_cross_impl.py
+python -m pytest -v mns_py/test_mns.py mns_py/test_cross_impl.py mns_py/test_address_m0_m1.py mns_py/test_address_m2.py mns_py/test_address_m3.py
 ```
 
 最近一次本地验证：
 
 | 检查 | 结果 |
 | --- | --- |
-| TypeScript 自动测试 | 22/22 通过 |
-| Python pytest（`.venv` + NumPy 2.5.5，含跨实现一致性） | 23/23 通过 |
-| Python ↔ TypeScript 跨实现一致性（`test_cross_impl.py`） | 14 组知识包 SHA-256 / `RejectionCode` 100% 一致；50 样本共享快照前向误差 `< 1e-12` |
+| TypeScript 自动测试 | 25/25 通过（含 M0–M3 地址序列标注、多语字典与稀疏多专家联合推理） |
+| Python pytest（`.venv` + NumPy 2.5.5，含跨实现一致性与 M0–M3） | 36/36 通过 |
+| Python ↔ TypeScript 跨实现一致性（`test_cross_impl.py` + `test_address_m0_m1/m2/m3.py`） | 14 组知识包 SHA-256 / `RejectionCode` 100% 一致；回归 & 四语地址前向误差 `< 1e-12`；字典校验与 M3 四策略联合推理 100% 一致 |
 | TypeScript 类型检查 | 通过 |
 | Vite 生产构建 | 通过；Vite 对配置中的 `__dirname` 发出兼容性提示 |
 | MNS 0.5 批量基准（3 任务 × 5 种子） | 30 组评测完成，68.4 秒，零校准/留出重叠 |

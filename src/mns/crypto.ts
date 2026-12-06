@@ -121,6 +121,11 @@ export function computePacketChecksum(payload: {
       verified: boolean;
     }>;
   }>;
+  sequenceSamples?: ReadonlyArray<{
+    text: string;
+    tokens: readonly string[];
+    tokenTags: readonly string[];
+  }>;
 }): string {
   const canonicalObj: Record<string, unknown> = {
     packetId: payload.packetId,
@@ -146,6 +151,13 @@ export function computePacketChecksum(payload: {
         fmt8(st.finalValue),
         Boolean(st.verified),
       ]),
+    }));
+  }
+  if (payload.sequenceSamples !== undefined) {
+    canonicalObj.sequenceSamples = payload.sequenceSamples.map((seq) => ({
+      text: seq.text,
+      tokens: [...seq.tokens],
+      tokenTags: [...seq.tokenTags],
     }));
   }
   const canonical = JSON.stringify(canonicalObj);
