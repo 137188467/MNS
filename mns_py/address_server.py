@@ -133,6 +133,10 @@ def serialize_cot_result(res: AddressCotResult) -> Dict[str, Any]:
             "valid": res.hierarchy_verification.valid,
             "conflicts": list(res.hierarchy_verification.conflicts),
             "inferredMissing": dict(res.hierarchy_verification.inferred_missing),
+            "adcode": res.hierarchy_verification.adcode,
+            "adcodeLevel": res.hierarchy_verification.adcode_level,
+            "disambiguationSource": res.hierarchy_verification.disambiguation_source,
+            "adcodeCandidates": list(res.hierarchy_verification.adcode_candidates),
         },
         "trace": {
             "backtrackCount": res.trace.backtrack_count,

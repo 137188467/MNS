@@ -336,7 +336,16 @@ function buildZhHansSplit(
         ['UNIT', unitM]
       );
 
-      const layout = pick(['head_mobile', 'tail_mobile', 'tail_landline', 'labelled_dual', 'glued_tail'] as const, rng);
+      const layout = pick(
+        [
+          'head_mobile',
+          'tail_mobile',
+          'tail_landline',
+          'labelled_dual',
+          'glued_tail',
+        ] as const,
+        rng
+      );
       if (layout === 'head_mobile') {
         if (mob.includes('*')) maskedFields.push('MOBILE');
         parts.push(['RECIPIENT', rec], [null, ' '], ['MOBILE', mob], [null, ' '], ...addrParts);

@@ -47,7 +47,7 @@ KW_ADMIN3 = frozenset({"区", "區", "县", "縣", "旗", "乡", "鄉"})
 KW_TOWN = frozenset({"街", "道", "镇", "鎮", "乡", "鄉", "里", "村", "堂"})
 KW_ROAD = frozenset({"路", "街", "道", "段", "st", "ave", "rd", "blvd", "dr", "ln", "way", "pl", "street", "avenue", "road", "boulevard", "drive", "parkway"})
 KW_HOUSE = frozenset({"号", "號", "弄", "巷", "no", "#"})
-KW_UNIT = frozenset({"栋", "棟", "幢", "座", "单", "單", "元", "楼", "樓", "层", "層", "室", "房", "户", "戶", "邨", "苑", "apt", "suite", "ste", "unit", "flat", "fl", "rm", "bldg", "tower", "block"})
+KW_UNIT = frozenset({"栋", "棟", "幢", "座", "单", "單", "元", "楼", "樓", "层", "層", "室", "房", "户", "戶", "邨", "苑", "棚", "档", "檔", "排", "铺", "舖", "仓", "倉", "apt", "suite", "ste", "unit", "flat", "fl", "rm", "bldg", "tower", "block"})
 KW_NOISE = frozenset({"备", "備", "注", "註", "丰", "巢", "快", "递", "遞", "柜", "櫃", "工", "作", "日", "送", "达", "達", "放", "近", "致"})
 KW_RECIPIENT_TITLE = frozenset({"先", "生", "女", "士", "小", "姐", "总", "總", "老", "师", "師", "收", "转", "轉", "交", "mr", "ms", "mrs", "miss", "dr", "attn"})
 KW_PHONE_CUE = frozenset({"手", "机", "機", "电", "電", "话", "話", "固", "座", "分", "转", "轉", "tel", "phone", "mob", "mobile", "cell", "ext", "call"})
@@ -131,7 +131,11 @@ def extract_address_token_features(tokens: Sequence[AddressToken], index: int) -
     # Keyword & neighbor cues
     feats[base + 13] = 1.0 if low in KW_COUNTRY else 0.0
     feats[base + 14] = 1.0 if low in KW_ADMIN1 else 0.0
-    feats[base + 15] = 1.0 if low in KW_ADMIN2 else 0.0
+    is_market_shi = low == "市" and (
+        (next_tok is not None and next_tok.text in ("场", "場"))
+        or (prev_tok is not None and prev_tok.text in ("超", "夜", "集"))
+    )
+    feats[base + 15] = 1.0 if (low in KW_ADMIN2 and not is_market_shi) else 0.0
     feats[base + 16] = 1.0 if low in KW_ADMIN3 else 0.0
     feats[base + 17] = 1.0 if low in KW_TOWN else 0.0
     feats[base + 18] = 1.0 if low in KW_ROAD else 0.0
@@ -241,44 +245,73 @@ def _build_legal_transition_table() -> Tuple[List[bool], List[bool], List[List[i
 
 
 _START_OK, _END_OK, _PREV_ALLOWED = _build_legal_transition_table()
+_END_OK_IDS = tuple(i for i, ok in enumerate(_END_OK) if ok)
+_CONT_PAIRS = tuple(
+    (tuple(_PREV_ALLOWED[c]) if not _START_OK[c] else ())
+    for c in range(len(BIOES_TAGS))
+)
 
 
 def viterbi_decode_bioes(probs_seq: Sequence[Sequence[float]]) -> List[str]:
     """
     Constrained Viterbi decoder over token probability distributions.
     Guarantees 100% structurally valid BIOES sequences (no orphan I-/E- or unclosed B-/I-).
+    O(T * |tags|) fast path exploiting shared closed-state predecessors for O/B/S tags.
     """
     t_len = len(probs_seq)
     if t_len == 0:
         return []
     num_tags = len(BIOES_TAGS)
     neg_inf = -1e18
+    _log = math.log
 
     dp: List[List[float]] = [[neg_inf] * num_tags for _ in range(t_len)]
     backptr: List[List[int]] = [[-1] * num_tags for _ in range(t_len)]
 
+    p0_row = probs_seq[0]
+    dp0 = dp[0]
     for c in range(num_tags):
         if _START_OK[c]:
-            dp[0][c] = math.log(max(1e-9, float(probs_seq[0][c])))
+            pv = float(p0_row[c])
+            dp0[c] = _log(pv if pv > 1e-9 else 1e-9)
 
     for t in range(1, t_len):
+        prev_dp = dp[t - 1]
+        cur_dp = dp[t]
+        cur_bp = backptr[t]
+        probs_t = probs_seq[t]
+
+        best_closed_score = neg_inf
+        best_closed_prev = -1
+        for p in _END_OK_IDS:
+            sc = prev_dp[p]
+            if sc > best_closed_score:
+                best_closed_score = sc
+                best_closed_prev = p
+
         for c in range(num_tags):
-            emit = math.log(max(1e-9, float(probs_seq[t][c])))
-            best_score = neg_inf
-            best_prev = -1
-            for p in _PREV_ALLOWED[c]:
-                cand = dp[t - 1][p] + emit
-                if cand > best_score:
-                    best_score = cand
-                    best_prev = p
-            dp[t][c] = best_score
-            backptr[t][c] = best_prev
+            pv = float(probs_t[c])
+            emit = _log(pv if pv > 1e-9 else 1e-9)
+            if _START_OK[c]:
+                cur_dp[c] = best_closed_score + emit
+                cur_bp[c] = best_closed_prev
+            else:
+                p_a, p_b = _CONT_PAIRS[c]
+                s_a = prev_dp[p_a]
+                s_b = prev_dp[p_b]
+                if s_b > s_a:
+                    cur_dp[c] = s_b + emit
+                    cur_bp[c] = p_b
+                else:
+                    cur_dp[c] = s_a + emit
+                    cur_bp[c] = p_a
 
     best_last = 0
     best_last_score = neg_inf
-    for c in range(num_tags):
-        if _END_OK[c] and dp[t_len - 1][c] > best_last_score:
-            best_last_score = dp[t_len - 1][c]
+    last_dp = dp[t_len - 1]
+    for c in _END_OK_IDS:
+        if last_dp[c] > best_last_score:
+            best_last_score = last_dp[c]
             best_last = c
 
     path_ids = [0] * t_len

@@ -302,6 +302,10 @@ function main(): void {
     inferredFields: Record<string, string>;
     bilingualRoadAlt: string | null;
     hierarchyValid: boolean;
+    adcode: string | null;
+    adcodeLevel: string | null;
+    disambiguationSource: string | null;
+    adcodeCandidates: string[];
     stepIds: string[];
     backtrackCount: number;
   }> | null = null;
@@ -340,6 +344,10 @@ function main(): void {
         inferredFields: res.inferredFields,
         bilingualRoadAlt: res.bilingualRoadAlt,
         hierarchyValid: res.hierarchyVerification.valid,
+        adcode: res.hierarchyVerification.adcode,
+        adcodeLevel: res.hierarchyVerification.adcodeLevel,
+        disambiguationSource: res.hierarchyVerification.disambiguationSource,
+        adcodeCandidates: res.hierarchyVerification.adcodeCandidates,
         stepIds: res.trace.steps.map((s) => s.stepId),
         backtrackCount: res.trace.backtrackCount,
       };
@@ -361,6 +369,10 @@ function main(): void {
       standardizedFields: Record<string, string>;
       inferredFields: Record<string, string>;
       bilingualRoadAlt: string | null;
+      adcode: string | null;
+      adcodeLevel: string | null;
+      disambiguationSource: string | null;
+      adcodeCandidates: string[];
     }>;
   } | null = null;
 
@@ -407,6 +419,10 @@ function main(): void {
           standardizedFields: res.standardizedFields,
           inferredFields: res.inferredFields,
           bilingualRoadAlt: res.bilingualRoadAlt,
+          adcode: res.hierarchyVerification.adcode,
+          adcodeLevel: res.hierarchyVerification.adcodeLevel,
+          disambiguationSource: res.hierarchyVerification.disambiguationSource,
+          adcodeCandidates: res.hierarchyVerification.adcodeCandidates,
         };
       }),
     };

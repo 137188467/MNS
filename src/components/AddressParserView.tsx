@@ -20,6 +20,16 @@ interface PresetSample {
 
 const PRESET_SAMPLES: readonly PresetSample[] = [
   {
+    label: '多行电商表单·直筒子市+批发市场棚号',
+    tag: 'zh_hans',
+    text: '收件人：杨志勇\n手机号码：18318957688\n所在地区：广东省中山市小榄镇\n详细地址：文田蔬菜批发市场A棚16号',
+  },
+  {
+    label: '同名区消歧·固话区号/邮编定 adcode',
+    tag: 'zh_hans',
+    text: '鼓楼区五四路66号 0591-87654321',
+  },
+  {
     label: '简体·脱敏姓名+手机+县级市+开发区',
     tag: 'zh_hans',
     text: '张*明 138****5678 广东省茂名市高州市金山街道金山开发区金辉路29号',
@@ -303,10 +313,10 @@ export const AddressParserView: React.FC = () => {
               </div>
 
               <textarea
-                rows={2}
+                rows={4}
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
-                placeholder="输入任意简体、繁体（港澳台）、英文或中英混写地址..."
+                placeholder="输入任意简体、繁体（港澳台）、英文、多行电商表单或中英混写地址..."
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 font-mono"
               />
 
@@ -351,20 +361,41 @@ export const AddressParserView: React.FC = () => {
               {/* Standardized Output & Hierarchy Completion */}
               {singleResult.cot && (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <h3 className="text-xs font-semibold text-slate-800">
-                      Step 4 标准化结构化输出（含缺省上级补全 & 缩写归一化）
+                      Step 4 标准化结构化输出（含缺省上级补全、GB/T 2260 adcode & 同名消歧）
                     </h3>
-                    <span
-                      className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
-                        singleResult.cot.hierarchyVerification.valid
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          : 'bg-rose-50 text-rose-700 border border-rose-200'
-                      }`}
-                    >
-                      {singleResult.cot.hierarchyVerification.valid ? '行政层级校验通过' : '存在层级冲突'}
-                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {singleResult.cot.hierarchyVerification.adcode && (
+                        <span className="text-[11px] px-2 py-0.5 rounded-full font-mono font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                          adcode {singleResult.cot.hierarchyVerification.adcode}
+                          {singleResult.cot.hierarchyVerification.disambiguationSource
+                            ? ` · ${singleResult.cot.hierarchyVerification.disambiguationSource}`
+                            : ''}
+                        </span>
+                      )}
+                      {singleResult.cot.hierarchyVerification.disambiguationSource === 'ambiguous' && (
+                        <span className="text-[11px] px-2 py-0.5 rounded-full font-medium bg-amber-50 text-amber-800 border border-amber-300">
+                          同名区县歧义（{singleResult.cot.hierarchyVerification.adcodeCandidates.length} 候选）
+                        </span>
+                      )}
+                      <span
+                        className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
+                          singleResult.cot.hierarchyVerification.valid
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : 'bg-rose-50 text-rose-700 border border-rose-200'
+                        }`}
+                      >
+                        {singleResult.cot.hierarchyVerification.valid ? '行政层级校验通过' : '存在层级冲突'}
+                      </span>
+                    </div>
                   </div>
+                  {singleResult.cot.hierarchyVerification.adcodeCandidates.length > 0 && (
+                    <div className="text-[11px] bg-amber-50 border border-amber-200 text-amber-900 px-3 py-1.5 rounded-md font-mono">
+                      同名区县候选（补充省/市/邮编/固话区号可自动消歧）：
+                      {singleResult.cot.hierarchyVerification.adcodeCandidates.join(' | ')}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                     {Object.entries(singleResult.cot.standardizedFields).map(([slot, val]) => {

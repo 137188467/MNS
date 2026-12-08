@@ -1,0 +1,431 @@
+{
+  "timestamp": "2026-12-07T17:17:47.209717+00:00",
+  "bundlePath": "D:\\SourceCode\\MNS\\public\\assets\\mns_address_bundle_v2.json",
+  "bundleVersion": "v2.0.0",
+  "bundleChecksum": "f600e9e12b0e1f780a1eb4e5ae84f89086bce291daa6c30e95d23bb87434525d",
+  "splitFilter": "all",
+  "totalSamples": 9166,
+  "overall": {
+    "macroF1": 0.9166,
+    "fullAddressEM": 0.9691,
+    "bioesLegalRate": 1.0,
+    "exactAdcodeAcc": 0.9987,
+    "adcodeEvalTotal": 9138,
+    "homonymDisambigAcc": 0.9274,
+    "homonymCuedTotal": 124,
+    "ambiguousAbstentionRate": 1.0,
+    "ambiguousTotal": 28,
+    "conflictRate": 0.0002,
+    "backtrackRate": 0.0047,
+    "avgLatencyMs": 2.874,
+    "p50LatencyMs": 2.563,
+    "p95LatencyMs": 4.652,
+    "p99LatencyMs": 10.809,
+    "qps": 336.8
+  },
+  "slots": {
+    "COUNTRY": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "em": 0.0,
+      "support": 0
+    },
+    "ADMIN1": {
+      "precision": 0.9984,
+      "recall": 0.9991,
+      "f1": 0.9988,
+      "em": 0.9977,
+      "support": 8145
+    },
+    "ADMIN2": {
+      "precision": 0.9988,
+      "recall": 0.9999,
+      "f1": 0.9993,
+      "em": 0.9993,
+      "support": 8853
+    },
+    "ADMIN3": {
+      "precision": 0.9938,
+      "recall": 0.9993,
+      "f1": 0.9966,
+      "em": 0.9934,
+      "support": 9144
+    },
+    "TOWN": {
+      "precision": 0.9902,
+      "recall": 0.9948,
+      "f1": 0.9925,
+      "em": 0.9896,
+      "support": 7486
+    },
+    "ROAD": {
+      "precision": 0.993,
+      "recall": 0.989,
+      "f1": 0.991,
+      "em": 0.9886,
+      "support": 8152
+    },
+    "HOUSE_NO": {
+      "precision": 0.9969,
+      "recall": 0.9969,
+      "f1": 0.9969,
+      "em": 0.9969,
+      "support": 9166
+    },
+    "UNIT": {
+      "precision": 0.9867,
+      "recall": 0.9875,
+      "f1": 0.9871,
+      "em": 0.9875,
+      "support": 6479
+    },
+    "POSTCODE": {
+      "precision": 1.0,
+      "recall": 0.9841,
+      "f1": 0.992,
+      "em": 0.9841,
+      "support": 2322
+    },
+    "POI_NOISE": {
+      "precision": 0.985,
+      "recall": 0.962,
+      "f1": 0.9734,
+      "em": 0.9616,
+      "support": 2525
+    },
+    "RECIPIENT": {
+      "precision": 0.9997,
+      "recall": 0.9997,
+      "f1": 0.9997,
+      "em": 0.9997,
+      "support": 3001
+    },
+    "MOBILE": {
+      "precision": 0.996,
+      "recall": 0.9983,
+      "f1": 0.9972,
+      "em": 0.9983,
+      "support": 3003
+    },
+    "LANDLINE": {
+      "precision": 1.0,
+      "recall": 0.9839,
+      "f1": 0.9919,
+      "em": 0.9839,
+      "support": 62
+    }
+  },
+  "buckets": {
+    "B1_PREFECTURE": {
+      "total": 6246,
+      "em": 6084,
+      "adcode_ok": 6246,
+      "joint_ok": 6084
+    },
+    "B2_MUNICIPALITY": {
+      "total": 258,
+      "em": 247,
+      "adcode_ok": 258,
+      "joint_ok": 247
+    },
+    "B3_DIRECT_TOWN": {
+      "total": 20,
+      "em": 20,
+      "adcode_ok": 20,
+      "joint_ok": 20
+    },
+    "B4_PROV_COUNTY": {
+      "total": 160,
+      "em": 154,
+      "adcode_ok": 160,
+      "joint_ok": 154
+    },
+    "B5_MINORITY_SPECIAL": {
+      "total": 1374,
+      "em": 1331,
+      "adcode_ok": 1374,
+      "joint_ok": 1331
+    },
+    "B6_COUNTY_CITY": {
+      "total": 948,
+      "em": 910,
+      "adcode_ok": 948,
+      "joint_ok": 910
+    },
+    "B7_HOMONYM": {
+      "total": 152,
+      "em": 136,
+      "adcode_ok": 143,
+      "joint_ok": 136
+    },
+    "B8_HK_MO_TW": {
+      "total": 8,
+      "adcode_ok": 5,
+      "em": 1,
+      "joint_ok": 1
+    }
+  },
+  "variants": {
+    "V1_STANDARD": {
+      "total": 2986,
+      "em": 2941,
+      "adcode_ok": 2983,
+      "joint_ok": 2941
+    },
+    "V2_ABBR_OMIT": {
+      "total": 1522,
+      "em": 1491,
+      "adcode_ok": 1522,
+      "joint_ok": 1491
+    },
+    "V3_HOMONYM_DISAMBIG": {
+      "total": 152,
+      "em": 136,
+      "adcode_ok": 143,
+      "joint_ok": 136
+    },
+    "V4_MULTILINE_FORM": {
+      "total": 1460,
+      "em": 1458,
+      "adcode_ok": 1460,
+      "joint_ok": 1458
+    },
+    "V5_MARKET_RURAL": {
+      "total": 1506,
+      "em": 1344,
+      "adcode_ok": 1506,
+      "joint_ok": 1344
+    },
+    "V6_CONTACT_MASKED_NOISE": {
+      "total": 1540,
+      "em": 1513,
+      "adcode_ok": 1540,
+      "joint_ok": 1513
+    }
+  },
+  "provinces": {
+    "上海市": {
+      "total": 52,
+      "em": 47,
+      "adcode_ok": 52,
+      "joint_ok": 47
+    },
+    "云南省": {
+      "total": 387,
+      "em": 380,
+      "adcode_ok": 387,
+      "joint_ok": 380
+    },
+    "全国重名(无线索)": {
+      "total": 28,
+      "em": 27,
+      "adcode_ok": 28,
+      "joint_ok": 27
+    },
+    "内蒙古自治区": {
+      "total": 328,
+      "em": 318,
+      "adcode_ok": 328,
+      "joint_ok": 318
+    },
+    "北京市": {
+      "total": 52,
+      "em": 51,
+      "adcode_ok": 52,
+      "joint_ok": 51
+    },
+    "台湾省": {
+      "total": 3,
+      "adcode_ok": 2
+    },
+    "吉林省": {
+      "total": 215,
+      "em": 208,
+      "adcode_ok": 215,
+      "joint_ok": 208
+    },
+    "四川省": {
+      "total": 551,
+      "em": 530,
+      "adcode_ok": 550,
+      "joint_ok": 530
+    },
+    "天津市": {
+      "total": 52,
+      "adcode_ok": 52,
+      "em": 50,
+      "joint_ok": 50
+    },
+    "宁夏回族自治区": {
+      "total": 66,
+      "em": 66,
+      "adcode_ok": 66,
+      "joint_ok": 66
+    },
+    "安徽省": {
+      "total": 359,
+      "adcode_ok": 359,
+      "em": 346,
+      "joint_ok": 346
+    },
+    "山东省": {
+      "total": 459,
+      "em": 445,
+      "adcode_ok": 459,
+      "joint_ok": 445
+    },
+    "山西省": {
+      "total": 369,
+      "em": 351,
+      "adcode_ok": 366,
+      "joint_ok": 351
+    },
+    "广东省": {
+      "total": 384,
+      "em": 375,
+      "adcode_ok": 383,
+      "joint_ok": 375
+    },
+    "广西壮族自治区": {
+      "total": 335,
+      "em": 332,
+      "adcode_ok": 335,
+      "joint_ok": 332
+    },
+    "新疆维吾尔自治区": {
+      "total": 348,
+      "em": 331,
+      "adcode_ok": 348,
+      "joint_ok": 331
+    },
+    "江苏省": {
+      "total": 320,
+      "em": 310,
+      "adcode_ok": 320,
+      "joint_ok": 310
+    },
+    "江西省": {
+      "total": 302,
+      "em": 293,
+      "adcode_ok": 302,
+      "joint_ok": 293
+    },
+    "河北省": {
+      "total": 580,
+      "em": 570,
+      "adcode_ok": 580,
+      "joint_ok": 570
+    },
+    "河南省": {
+      "total": 547,
+      "em": 525,
+      "adcode_ok": 547,
+      "joint_ok": 525
+    },
+    "浙江省": {
+      "total": 276,
+      "em": 270,
+      "adcode_ok": 276,
+      "joint_ok": 270
+    },
+    "海南省": {
+      "total": 115,
+      "em": 110,
+      "adcode_ok": 115,
+      "joint_ok": 110
+    },
+    "湖北省": {
+      "total": 325,
+      "em": 317,
+      "adcode_ok": 325,
+      "joint_ok": 317
+    },
+    "湖南省": {
+      "total": 404,
+      "em": 389,
+      "adcode_ok": 404,
+      "joint_ok": 389
+    },
+    "澳门特别行政区": {
+      "total": 2,
+      "adcode_ok": 1
+    },
+    "甘肃省": {
+      "total": 268,
+      "em": 260,
+      "adcode_ok": 268,
+      "joint_ok": 260
+    },
+    "福建省": {
+      "total": 256,
+      "em": 250,
+      "adcode_ok": 256,
+      "joint_ok": 250
+    },
+    "西藏自治区": {
+      "total": 236,
+      "em": 228,
+      "adcode_ok": 236,
+      "joint_ok": 228
+    },
+    "贵州省": {
+      "total": 266,
+      "em": 261,
+      "adcode_ok": 266,
+      "joint_ok": 261
+    },
+    "辽宁省": {
+      "total": 310,
+      "em": 302,
+      "adcode_ok": 309,
+      "joint_ok": 302
+    },
+    "重庆市": {
+      "total": 116,
+      "em": 113,
+      "adcode_ok": 116,
+      "joint_ok": 113
+    },
+    "陕西省": {
+      "total": 325,
+      "em": 316,
+      "adcode_ok": 325,
+      "joint_ok": 316
+    },
+    "青海省": {
+      "total": 137,
+      "em": 133,
+      "adcode_ok": 136,
+      "joint_ok": 133
+    },
+    "香港特别行政区": {
+      "total": 3,
+      "adcode_ok": 2,
+      "em": 1,
+      "joint_ok": 1
+    },
+    "黑龙江省": {
+      "total": 390,
+      "em": 378,
+      "adcode_ok": 388,
+      "joint_ok": 378
+    }
+  },
+  "failureBuckets": {
+    "OTHER_SPAN_MISMATCH": 108,
+    "TOWN_VILLAGE_BOUNDARY": 81,
+    "CONTACT_OR_NOISE_LEAK": 73,
+    "MINORITY_SUFFIX_SPLIT": 12,
+    "HOMONYM_MISDISAMBIG": 9
+  },
+  "tsParity": {
+    "ran": true,
+    "total": 200,
+    "exactMatches": 200,
+    "parityRate": 1.0,
+    "signatureVerified": true,
+    "elapsedMs": 3937.4,
+    "mismatches": []
+  }
+}

@@ -1971,6 +1971,98 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
           }
         ),
     },
+    {
+      id: 'test_address_m77_p01_multiline_market_and_adcode_disambiguation',
+      name: '地址识别 M7.7 & P0.1：多行电商表单、直筒子市、批发市场棚号与 GB/T 2260 同名消歧',
+      run: () =>
+        measureTest(
+          'test_address_m77_p01_multiline_market_and_adcode_disambiguation',
+          '地址识别 M7.7 & P0.1：多行电商表单、直筒子市、批发市场棚号与 GB/T 2260 同名消歧',
+          '地址识别 M7.7/P0.1',
+          () => {
+            const gaz = loadAddressGazetteer();
+            // P0.1: Homonym disambiguation via postcode, landline area code, and honest ambiguous fallback
+            const cyBj = gaz.verifyAdminHierarchy([
+              { slot: 'ADMIN3', start: 0, end: 3, text: '朝阳区' },
+              { slot: 'LANDLINE', start: 4, end: 16, text: '010-62345678' },
+            ]);
+            const cyCc = gaz.verifyAdminHierarchy([
+              { slot: 'ADMIN3', start: 0, end: 3, text: '朝阳区' },
+              { slot: 'POSTCODE', start: 4, end: 10, text: '130012' },
+            ]);
+            const glFz = gaz.verifyAdminHierarchy([
+              { slot: 'ADMIN3', start: 0, end: 3, text: '鼓楼区' },
+              { slot: 'LANDLINE', start: 4, end: 17, text: '0591-87654321' },
+            ]);
+            const cyAmb = gaz.verifyAdminHierarchy([
+              { slot: 'ADMIN3', start: 0, end: 3, text: '朝阳区' },
+            ]);
+            const zsDirect = gaz.verifyAdminHierarchy([
+              { slot: 'ADMIN1', start: 0, end: 3, text: '广东省' },
+              { slot: 'ADMIN2', start: 3, end: 6, text: '中山市' },
+              { slot: 'TOWN', start: 6, end: 9, text: '小榄镇' },
+            ]);
+
+            const adcodeOk =
+              cyBj.adcode === '110105' &&
+              cyBj.disambiguationSource === 'landline_area_code' &&
+              cyBj.inferredMissing.ADMIN2 === '北京市' &&
+              cyCc.adcode === '220104' &&
+              cyCc.disambiguationSource === 'postcode' &&
+              cyCc.inferredMissing.ADMIN2 === '长春市' &&
+              glFz.adcode === '350102' &&
+              glFz.disambiguationSource === 'landline_area_code' &&
+              glFz.inferredMissing.ADMIN2 === '福州市' &&
+              cyAmb.adcode === null &&
+              cyAmb.disambiguationSource === 'ambiguous' &&
+              cyAmb.adcodeCandidates.length === 2 &&
+              zsDirect.adcode === '442000' &&
+              zsDirect.adcodeLevel === 'ADMIN2';
+
+            // M7.7: End-to-end multi-line e-commerce form + direct-town + wholesale market booth
+            const ds = buildM2AddressDataset({
+              seed: 202604,
+              trainPerScript: 75,
+              calPerScript: 20,
+              holdoutPerScript: 25,
+            });
+            const tHans = new AddressSequenceTagger({
+              expertId: 'expert_m77_zh_hans',
+              scriptSpecialty: 'zh_hans',
+              hiddenDim: 56,
+              seed: 202604,
+            });
+            tHans.train(
+              ds.train.filter((r) => r.example.script === 'zh_hans').map((r) => r.example),
+              { epochs: 22, batchSize: 32, learningRate: 0.015, seed: 202604 }
+            );
+            const eng = new AddressMultiExpertEngine({ experts: [tHans] });
+            eng.calibrate(ds.calibration.filter((r) => r.example.script === 'zh_hans'));
+            const cot = new AddressCotExecutor({ engine: eng });
+
+            const zs = cot.parse(
+              '收件人：杨志勇\n手机号码：18318957688\n所在地区：广东省中山市小榄镇\n详细地址：文田蔬菜批发市场A棚16号'
+            );
+            const multilineOk =
+              zs.standardizedFields.RECIPIENT === '杨志勇' &&
+              zs.standardizedFields.MOBILE === '18318957688' &&
+              zs.standardizedFields.ADMIN1 === '广东省' &&
+              zs.standardizedFields.ADMIN2 === '中山市' &&
+              zs.standardizedFields.TOWN === '小榄镇' &&
+              zs.standardizedFields.HOUSE_NO === '16号' &&
+              zs.standardizedFields.POSTCODE === undefined &&
+              zs.hierarchyVerification.adcode === '442000';
+
+            const passed = adcodeOk && multilineOk;
+            return {
+              passed,
+              expected: 'P0.1 同名消歧(邮编/区号/诚实歧义)+adcode 与 M7.7 多行表单/直筒子市/批发市场棚号全通过',
+              actual: `adcodeOk=${adcodeOk}, multilineOk=${multilineOk}`,
+              detail: `zs=${JSON.stringify(zs.standardizedFields)}, adcode=${zs.hierarchyVerification.adcode}`,
+            };
+          }
+        ),
+    },
   ];
 }
 

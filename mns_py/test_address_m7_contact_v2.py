@@ -165,6 +165,11 @@ class TestAddressM7ContactV2(unittest.TestCase):
             "广东省广州市天河区林和街道天河路108号 400-888-6688",
             "香港新界荃灣區青山公路68號嘉湖山莊翠湖居3座11樓E室 林先生收 +852 9*** 5678",
             "Attn: John S***, Suite ***, 350 Fifth Ave., New York, NY 10016-2401, USA Tel: (415) ***-0192",
+            "收件人：杨志勇\n手机号码：18318957688\n所在地区：广东省中山市小榄镇\n详细地址：文田蔬菜批发市场A棚16号",
+            "朝阳区建外街道知春路18号 010-62345678",
+            "朝阳区红旗街88号 130012",
+            "鼓楼区五四路66号 0591-87654321",
+            "朝阳区建外街道知春路18号",
         ]
 
         payload = {
@@ -199,6 +204,79 @@ class TestAddressM7ContactV2(unittest.TestCase):
             py_res = rt.cot.parse(text)
             self.assertEqual(ts_pred["tags"], py_res.tags, text)
             self.assertEqual(ts_pred["standardizedFields"], py_res.standardized_fields, text)
+            self.assertEqual(ts_pred["adcode"], py_res.hierarchy_verification.adcode, text)
+            self.assertEqual(ts_pred["adcodeLevel"], py_res.hierarchy_verification.adcode_level, text)
+            self.assertEqual(
+                ts_pred["disambiguationSource"],
+                py_res.hierarchy_verification.disambiguation_source,
+                text,
+            )
+            self.assertEqual(
+                ts_pred["adcodeCandidates"],
+                list(py_res.hierarchy_verification.adcode_candidates),
+                text,
+            )
+
+    def test_04_m77_multiline_market_direct_town_and_p01_adcode_disambiguation(self) -> None:
+        coord_kp = Ed25519KeyPair.from_deterministic_label("coordinator_mns")
+        rt = load_address_bundle(
+            DEFAULT_BUNDLE_PATH,
+            require_signature=True,
+            trusted_coordinator_pub_hex=coord_kp.public_key_hex,
+        )
+
+        # 1) M7.7: Multi-line e-commerce form + direct-town city (中山市->小榄镇) + market booth (文田蔬菜批发市场A棚16号)
+        r_zs = rt.cot.parse(
+            "收件人：杨志勇\n手机号码：18318957688\n所在地区：广东省中山市小榄镇\n详细地址：文田蔬菜批发市场A棚16号"
+        )
+        self.assertFalse(has_illegal_bioes_sequence(r_zs.tags))
+        self.assertEqual(r_zs.standardized_fields.get("RECIPIENT"), "杨志勇")
+        self.assertEqual(r_zs.standardized_fields.get("MOBILE"), "18318957688")
+        self.assertEqual(r_zs.standardized_fields.get("COUNTRY"), "中国")
+        self.assertEqual(r_zs.standardized_fields.get("ADMIN1"), "广东省")
+        self.assertEqual(r_zs.standardized_fields.get("ADMIN2"), "中山市")
+        self.assertEqual(r_zs.standardized_fields.get("TOWN"), "小榄镇")
+        self.assertEqual(r_zs.standardized_fields.get("POI_NOISE"), "文田蔬菜批发市场")
+        self.assertEqual(r_zs.standardized_fields.get("UNIT"), "A棚")
+        self.assertEqual(r_zs.standardized_fields.get("HOUSE_NO"), "16号")
+        self.assertNotIn("POSTCODE", r_zs.standardized_fields)
+        self.assertEqual(r_zs.hierarchy_verification.adcode, "442000")
+        self.assertEqual(r_zs.hierarchy_verification.adcode_level, "ADMIN2")
+        self.assertTrue(r_zs.hierarchy_verification.valid)
+
+        # 2) P0.1: Homonym district disambiguated by landline area code (朝阳区 + 010 -> 北京 110105)
+        r_cy_bj = rt.cot.parse("朝阳区建外街道知春路18号 010-62345678")
+        self.assertEqual(r_cy_bj.hierarchy_verification.adcode, "110105")
+        self.assertEqual(r_cy_bj.hierarchy_verification.disambiguation_source, "landline_area_code")
+        self.assertEqual(r_cy_bj.standardized_fields.get("ADMIN1"), "北京市")
+        self.assertEqual(r_cy_bj.standardized_fields.get("ADMIN2"), "北京市")
+
+        # 3) P0.1: Homonym district disambiguated by postcode prefix (朝阳区 + 130012 -> 长春 220104)
+        r_cy_cc = rt.cot.parse("朝阳区红旗街88号 130012")
+        self.assertEqual(r_cy_cc.hierarchy_verification.adcode, "220104")
+        self.assertEqual(r_cy_cc.hierarchy_verification.disambiguation_source, "postcode")
+        self.assertEqual(r_cy_cc.standardized_fields.get("ADMIN1"), "吉林省")
+        self.assertEqual(r_cy_cc.standardized_fields.get("ADMIN2"), "长春市")
+
+        # 4) P0.1: Homonym district disambiguated by landline area code (鼓楼区 + 0591 -> 福州 350102)
+        r_gl_fz = rt.cot.parse("鼓楼区五四路66号 0591-87654321")
+        self.assertEqual(r_gl_fz.hierarchy_verification.adcode, "350102")
+        self.assertEqual(r_gl_fz.hierarchy_verification.disambiguation_source, "landline_area_code")
+        self.assertEqual(r_gl_fz.standardized_fields.get("ADMIN1"), "福建省")
+        self.assertEqual(r_gl_fz.standardized_fields.get("ADMIN2"), "福州市")
+
+        # 5) P0.1: Honest ambiguous reporting when no province/city/postcode/area-code cues exist
+        r_cy_amb = rt.cot.parse("朝阳区建外街道知春路18号")
+        self.assertIsNone(r_cy_amb.hierarchy_verification.adcode)
+        self.assertEqual(r_cy_amb.hierarchy_verification.disambiguation_source, "ambiguous")
+        self.assertEqual(len(r_cy_amb.hierarchy_verification.adcode_candidates), 2)
+        self.assertNotIn("ADMIN2", r_cy_amb.standardized_fields)
+
+        # 6) P0.1: Exact hierarchy county-level city adcode (茂名市高州市 -> 440981)
+        r_gz = rt.cot.parse("张*明 138****5678 广东省茂名市高州市金山街道金山开发区金辉路29号")
+        self.assertEqual(r_gz.hierarchy_verification.adcode, "440981")
+        self.assertEqual(r_gz.hierarchy_verification.adcode_level, "ADMIN3")
+        self.assertEqual(r_gz.hierarchy_verification.disambiguation_source, "exact_hierarchy")
 
 
 if __name__ == "__main__":

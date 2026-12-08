@@ -44,7 +44,7 @@ const KW_ADMIN3 = new Set(['区', '區', '县', '縣', '旗', '乡', '鄉']);
 const KW_TOWN = new Set(['街', '道', '镇', '鎮', '乡', '鄉', '里', '村', '堂']);
 const KW_ROAD = new Set(['路', '街', '道', '段', 'st', 'ave', 'rd', 'blvd', 'dr', 'ln', 'way', 'pl', 'street', 'avenue', 'road', 'boulevard', 'drive', 'parkway']);
 const KW_HOUSE = new Set(['号', '號', '弄', '巷', 'no', '#']);
-const KW_UNIT = new Set(['栋', '棟', '幢', '座', '单', '單', '元', '楼', '樓', '层', '層', '室', '房', '户', '戶', '邨', '苑', 'apt', 'suite', 'ste', 'unit', 'flat', 'fl', 'rm', 'bldg', 'tower', 'block']);
+const KW_UNIT = new Set(['栋', '棟', '幢', '座', '单', '單', '元', '楼', '樓', '层', '層', '室', '房', '户', '戶', '邨', '苑', '棚', '档', '檔', '排', '铺', '舖', '仓', '倉', 'apt', 'suite', 'ste', 'unit', 'flat', 'fl', 'rm', 'bldg', 'tower', 'block']);
 const KW_NOISE = new Set(['备', '備', '注', '註', '丰', '巢', '快', '递', '遞', '柜', '櫃', '工', '作', '日', '送', '达', '達', '放', '近', '致']);
 const KW_RECIPIENT_TITLE = new Set(['先', '生', '女', '士', '小', '姐', '总', '總', '老', '师', '師', '收', '转', '轉', '交', 'mr', 'ms', 'mrs', 'miss', 'dr', 'attn']);
 const KW_PHONE_CUE = new Set(['手', '机', '機', '电', '電', '话', '話', '固', '座', '分', '转', '轉', 'tel', 'phone', 'mob', 'mobile', 'cell', 'ext', 'call']);
@@ -137,7 +137,11 @@ export function extractAddressTokenFeatures(
 
   feats[base + 13] = KW_COUNTRY.has(low) ? 1 : 0;
   feats[base + 14] = KW_ADMIN1.has(low) ? 1 : 0;
-  feats[base + 15] = KW_ADMIN2.has(low) ? 1 : 0;
+  const isMarketShi =
+    low === '市' &&
+    ((nextTok !== null && (nextTok.text === '场' || nextTok.text === '場')) ||
+      (prevTok !== null && (prevTok.text === '超' || prevTok.text === '夜' || prevTok.text === '集')));
+  feats[base + 15] = KW_ADMIN2.has(low) && !isMarketShi ? 1 : 0;
   feats[base + 16] = KW_ADMIN3.has(low) ? 1 : 0;
   feats[base + 17] = KW_TOWN.has(low) ? 1 : 0;
   feats[base + 18] = KW_ROAD.has(low) ? 1 : 0;

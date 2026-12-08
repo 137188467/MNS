@@ -351,7 +351,13 @@ def _build_zh_hans_split(
                 ("UNIT", unit_m),
             ])
 
-            layout = rng.choice(["head_mobile", "tail_mobile", "tail_landline", "labelled_dual", "glued_tail"])
+            layout = rng.choice([
+                "head_mobile",
+                "tail_mobile",
+                "tail_landline",
+                "labelled_dual",
+                "glued_tail",
+            ])
             if layout == "head_mobile":
                 if "*" in mob:
                     masked_fields.append("MOBILE")

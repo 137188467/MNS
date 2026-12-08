@@ -151,3 +151,5 @@
    - **线上难例回流闭环（Active Learning）**：自动收集低置信度/触发 Step 3 回溯/人工改单样本 → 脱敏 → 预标复核 → 追加至 `data/address_dataset/custom_train.jsonl` → 通过 MNS Copy-on-Write + Replay 门禁增量微调与热更新。
 2. **数据量级经验门槛**：可用级（每语种 `5k–10k`）→ 商用稳定级（每语种 `30k–80k` + 5k 零泄漏黄金集 + 全量五级区划词典特征）→ 头部物流级（`100k+` 脱敏真实面单 + 周级难例回流）。
 3. **模型容量平滑升级**：万级以上数据时，可在 MNS 多专家框架内将单专家骨干升级为「词典 Trie 匹配特征 + BiGRU/Dilated-CNN + CRF」或「TinyBERT/MacBERT-mini + CRF 教师 → M5 CoT 轨迹蒸馏至轻量 CPU 学生」，兼得商用精度与毫秒级 CPU 推理。
+
+> 完整的商业化落地路线（P0–P2 安全合规、高并发工程化、全量区划与待修真实表单清单）已独立保存至 [COMMERCIAL_ROADMAP.md](COMMERCIAL_ROADMAP.md)。

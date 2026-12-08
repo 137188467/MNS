@@ -98,9 +98,48 @@ _RECIPIENT_GEO_SUFFIXES: Tuple[str, ...] = (
     "省", "市", "区", "區", "县", "縣", "街道", "镇", "鎮", "路", "街", "道", "号", "號", "室", "楼", "樓", "栋", "棟", "座", "开发区", "工业园", "高新区",
 )
 _LABEL_PREFIX_RE = re.compile(
-    r"^(?:收件人|联系人|聯絡人|姓名|手机|手機|电话|電話|固话|固話|地址|Tel|Phone|Mobile|Attn|c/o)\s*[:：]?\s*",
+    r"^(?:收件人|收货人|收貨人|联系人|聯絡人|收件姓名|姓名|手机号码|手機號碼|手机号|手機號|联系电话|聯繫電話|联系方式|聯繫方式|手机|手機|电话|電話|固话|固話|座机|座機|所在地区|所在地區|收货地区|收貨地區|省市区|省市區|地区|地區|详细地址|詳細地址|收货地址|收貨地址|街道地址|联系地址|地址|邮政编码|郵政編碼|邮编|郵編|Tel|Phone|Mobile|Attn|c/o)\s*[:：]?\s*",
     re.IGNORECASE,
 )
+
+# E-commerce multi-line / key-value form keys (requires explicit colon : / ：)
+_FORM_KEY_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s,，;；]))"
+    r"(收件人|收货人|收貨人|联系人|聯絡人|收件姓名|姓名|"
+    r"手机号码|手機號碼|手机号|手機號|联系电话|聯繫電話|联系方式|聯繫方式|手机|手機|电话|電話|固话|固話|座机|座機|"
+    r"所在地区|所在地區|收货地区|收貨地區|省市区|省市區|地区|地區|"
+    r"详细地址|詳細地址|收货地址|收貨地址|街道地址|联系地址|地址|"
+    r"邮政编码|郵政編碼|邮编|郵編)\s*[:：]"
+)
+_FORM_KEY_KIND_MAP: Dict[str, str] = {
+    **{k: "RECIPIENT" for k in ("收件人", "收货人", "收貨人", "联系人", "聯絡人", "收件姓名", "姓名")},
+    **{k: "PHONE" for k in ("手机号码", "手機號碼", "手机号", "手機號", "联系电话", "聯繫電話", "联系方式", "聯繫方式", "手机", "手機", "电话", "電話", "固话", "固話", "座机", "座機")},
+    **{k: "REGION" for k in ("所在地区", "所在地區", "收货地区", "收貨地區", "省市区", "省市區", "地区", "地區")},
+    **{k: "DETAIL" for k in ("详细地址", "詳細地址", "收货地址", "收貨地址", "街道地址", "联系地址", "地址")},
+    **{k: "POSTCODE" for k in ("邮政编码", "郵政編碼", "邮编", "郵編")},
+}
+
+
+def _mask_form_keys_1to1(text: str) -> Tuple[str, List[Tuple[str, int, int]]]:
+    """
+    Replaces explicit e-commerce form keys (e.g. '收件人：', '手机号码：', '所在地区：', '详细地址：')
+    with equal-length spaces (1:1 offset preservation) and returns semantic value-range hints.
+    """
+    matches = list(_FORM_KEY_RE.finditer(text))
+    if not matches:
+        return text, []
+    chars = list(text)
+    hints: List[Tuple[str, int, int]] = []
+    for idx, m in enumerate(matches):
+        ks, ke = m.span()
+        for p in range(ks, ke):
+            chars[p] = " "
+        kind = _FORM_KEY_KIND_MAP.get(m.group(1), "DETAIL")
+        next_limit = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        nl_pos = text.find("\n", ke, next_limit)
+        ve = nl_pos if nl_pos != -1 else next_limit
+        hints.append((kind, ke, ve))
+    return "".join(chars), hints
 
 _EN_UNIT_WORDS = frozenset({"apt", "apt.", "suite", "ste", "ste.", "unit", "flat", "fl", "fl.", "rm", "bldg", "block", "tower"})
 _EN_ROAD_SUFFIXES = frozenset({"st", "st.", "street", "ave", "ave.", "avenue", "rd", "rd.", "road", "blvd", "blvd.", "boulevard", "dr", "dr.", "drive", "ln", "ln.", "lane", "pkwy", "parkway", "pl", "way"})
@@ -114,12 +153,27 @@ _CJK_ZONE_SUFFIXES: Tuple[str, ...] = (
     "高新技术开发区",
     "高新产业开发区",
     "经济开发区",
+    "蔬菜批发市场",
+    "水产批发市场",
+    "农贸批发市场",
     "工業園區",
     "產業園區",
     "科技園區",
     "工业园区",
     "产业园区",
     "科技园区",
+    "批发市场",
+    "批發市場",
+    "农贸市场",
+    "農貿市場",
+    "蔬菜市场",
+    "水产市场",
+    "建材市场",
+    "综合市场",
+    "交易市场",
+    "商业广场",
+    "购物中心",
+    "物流中心",
     "開發區",
     "高新區",
     "經開區",
@@ -143,6 +197,11 @@ _CJK_ZONE_SUFFIXES: Tuple[str, ...] = (
     "创业园",
     "物流园",
     "商贸城",
+    "装饰城",
+    "建材城",
+    "汽配城",
+    "市场",
+    "市場",
 )
 _CJK_ZONE_BARE_SET = frozenset(_CJK_ZONE_SUFFIXES)
 _CJK_ROAD_SUFFIXES: Tuple[str, ...] = (
@@ -390,22 +449,26 @@ class AddressCotExecutor:
             sel_experts = core_res.selected_experts
             calls = core_res.expert_calls
 
-        # Merge core tags + Step 1 noise tags aligned 1:1 with raw_text tokens
-        core_tok_count = len(tokenize_address(core_text))
-        if noise_span is not None and core_tok_count <= len(all_tokens):
-            merged_tags = list(core_tags)
-            rem = len(all_tokens) - core_tok_count
-            if rem == 1:
-                merged_tags.append("S-POI_NOISE")
-            elif rem >= 2:
-                merged_tags.append("B-POI_NOISE")
-                for _ in range(rem - 2):
-                    merged_tags.append("I-POI_NOISE")
-                merged_tags.append("E-POI_NOISE")
-        elif len(core_tags) == len(all_tokens):
-            merged_tags = list(core_tags)
+        # Merge core tags + Step 1 noise tags aligned 1:1 by exact character offsets with raw_text tokens
+        core_tokens = tokenize_address(core_text)
+        if len(core_tags) == len(core_tokens):
+            offset_to_tag = {
+                (tk.start, tk.end): tg for tk, tg in zip(core_tokens, core_tags)
+            }
+            merged_tags = [offset_to_tag.get((tk.start, tk.end), "O") for tk in all_tokens]
+            if noise_span is not None:
+                ns_st, ns_ed = noise_span
+                noise_idxs = [
+                    i for i, tk in enumerate(all_tokens) if tk.start >= ns_st and tk.end <= ns_ed
+                ]
+                if len(noise_idxs) == 1:
+                    merged_tags[noise_idxs[0]] = "S-POI_NOISE"
+                elif len(noise_idxs) >= 2:
+                    merged_tags[noise_idxs[0]] = "B-POI_NOISE"
+                    for ni in noise_idxs[1:-1]:
+                        merged_tags[ni] = "I-POI_NOISE"
+                    merged_tags[noise_idxs[-1]] = "E-POI_NOISE"
         else:
-            # Fallback if lengths ever differ
             full_res = self.engine.predict(norm_text, strategy=strategy, use_viterbi=True)
             merged_tags = list(full_res.tags)
             core_conf = full_res.avg_confidence
@@ -422,6 +485,7 @@ class AddressCotExecutor:
         tokens: Sequence[AddressToken],
         spans: Sequence[AddressSpan],
         profile: ScriptProfile,
+        form_key_hints: Sequence[Tuple[str, int, int]] = (),
     ) -> Tuple[List[AddressSpan], List[str]]:
         """
         Gazetteer-guided residual boundary & slot repair (Step 3):
@@ -439,6 +503,40 @@ class AddressCotExecutor:
             spans_list = list(spans)
             while idx < len(spans_list):
                 sp = spans_list[idx]
+                # Case 1_phone_trim: Trim any stray trailing CJK/whitespace absorbed into MOBILE/LANDLINE
+                if sp.slot in ("MOBILE", "LANDLINE"):
+                    m_trim = re.search(r"[\d\*][^\d\*]*$", sp.text)
+                    if m_trim and m_trim.start() + 1 < len(sp.text):
+                        tail_extra = sp.text[m_trim.start() + 1 :]
+                        if any("\u4e00" <= ch <= "\u9fff" for ch in tail_extra):
+                            new_end = sp.start + m_trim.start() + 1
+                            sp = AddressSpan(sp.slot, sp.start, new_end, raw_text[sp.start : new_end])
+                            notes.append(f"号码尾部中文截断: {spans_list[idx].text}->{sp.text}")
+
+                # Case 1_prefix: Recover 1-char truncated leading CJK character on known ADMIN1/ADMIN2/ADMIN3
+                # (e.g. '建省' -> '福建省', '庆市' -> '重庆市' when leading char was dropped as O or spurious 1-char span)
+                if sp.start > 0:
+                    ext1 = raw_text[sp.start - 1 : sp.end]
+                    is_known_ext1 = (
+                        (sp.slot == "ADMIN1" and sp.text not in self._known_admin1 and ext1 in self._known_admin1)
+                        or (sp.slot == "ADMIN2" and sp.text not in self._known_admin2 and ext1 in self._known_admin2)
+                        or (sp.slot == "ADMIN3" and sp.text not in self._known_admin3 and ext1 in self._known_admin3)
+                    )
+                    if is_known_ext1:
+                        prev_end = repaired[-1].end if repaired else 0
+                        if sp.start > prev_end:
+                            sp = AddressSpan(sp.slot, sp.start - 1, sp.end, ext1)
+                            notes.append(f"区划首字补全: {spans_list[idx].text}->{ext1}")
+                        elif (
+                            repaired
+                            and repaired[-1].start == sp.start - 1
+                            and repaired[-1].end == sp.start
+                            and repaired[-1].slot not in ("COUNTRY", "ADMIN1", "ADMIN2", "ADMIN3")
+                        ):
+                            repaired.pop()
+                            sp = AddressSpan(sp.slot, sp.start - 1, sp.end, ext1)
+                            notes.append(f"区划首字合并补全: {spans_list[idx].text}->{ext1}")
+
                 # Case 1a: Merged ADMIN2+ADMIN3 inside a single ADMIN3 span (e.g. 新界荃灣區)
                 if sp.slot == "ADMIN3" and sp.text not in self._known_admin3:
                     split_done = False
@@ -582,6 +680,43 @@ class AddressCotExecutor:
                     h_idx += 1
                     continue
 
+                if (
+                    sp.slot == "ADMIN3"
+                    and prev_admin2_text is not None
+                    and not seen_town_or_road_h
+                    and (
+                        sp.text.endswith(("镇", "鎮", "街道", "乡", "鄉"))
+                        or (
+                            not sp.text.endswith(("区", "區", "县", "縣", "市", "旗", "堂區", "堂区"))
+                            and sp.end < len(raw_text)
+                            and raw_text[sp.end] in ("镇", "鎮", "乡", "鄉")
+                        )
+                    )
+                ):
+                    new_end = sp.end + 1 if (sp.end < len(raw_text) and raw_text[sp.end] in ("镇", "鎮", "乡", "鄉") and not sp.text.endswith(("镇", "鎮", "乡", "鄉"))) else sp.end
+                    town_txt = raw_text[sp.start : new_end]
+                    hier_repaired.append(AddressSpan("TOWN", sp.start, new_end, town_txt))
+                    notes.append(f"直筒子市镇级校正: ADMIN3({sp.text})->TOWN({town_txt})")
+                    seen_town_or_road_h = True
+                    h_idx += 1
+                    continue
+
+                if (
+                    sp.slot == "TOWN"
+                    and sp.text in ("镇", "鎮", "乡", "鄉", "街道", "里")
+                    and hier_repaired
+                    and hier_repaired[-1].slot in ("ADMIN2", "ADMIN3")
+                ):
+                    gap_start = hier_repaired[-1].end
+                    gap_txt = raw_text[gap_start : sp.start]
+                    if 1 <= len(gap_txt) <= 3 and all("\u4e00" <= ch <= "\u9fff" for ch in gap_txt):
+                        full_town = raw_text[gap_start : sp.end]
+                        hier_repaired.append(AddressSpan("TOWN", gap_start, sp.end, full_town))
+                        notes.append(f"镇街前缀补全: {sp.text}->TOWN({full_town})")
+                        seen_town_or_road_h = True
+                        h_idx += 1
+                        continue
+
                 hier_repaired.append(sp)
                 if sp.slot == "ADMIN2" and prev_admin2_text is None:
                     prev_admin2_text = sp.text
@@ -591,7 +726,7 @@ class AddressCotExecutor:
                     seen_town_or_road_h = True
                 h_idx += 1
 
-            # (b) Consolidate sub-town development zones / industrial parks (e.g. 金山+开发区 -> POI_NOISE: 金山开发区)
+            # (b) Consolidate sub-town development zones / industrial parks / wholesale markets
             zone_repaired: List[AddressSpan] = []
             seen_admin3_z = False
             seen_town_z = False
@@ -599,7 +734,34 @@ class AddressCotExecutor:
             while z_idx < len(hier_repaired):
                 sp = hier_repaired[z_idx]
                 if seen_town_z or seen_admin3_z:
-                    # Merge prefix + zone suffix (e.g. ROAD:金山 + ADMIN3:开发区 -> POI_NOISE:金山开发区)
+                    # Merge 2..3 contiguous spans forming a zone or market name (e.g. 文田蔬菜+批发市场 -> POI_NOISE)
+                    merged_k = 0
+                    for look_k in (3, 2):
+                        if z_idx + look_k <= len(hier_repaired):
+                            chunk = hier_repaired[z_idx : z_idx + look_k]
+                            if all(
+                                chunk[j].end == chunk[j + 1].start for j in range(look_k - 1)
+                            ) and all(
+                                c.slot not in ("COUNTRY", "ADMIN1", "HOUSE_NO", "UNIT", "POSTCODE", "MOBILE", "LANDLINE")
+                                for c in chunk
+                            ):
+                                cand_txt = raw_text[chunk[0].start : chunk[-1].end]
+                                left_txt = chunk[0].text
+                                if (
+                                    len(cand_txt) <= 14
+                                    and cand_txt.endswith(_CJK_ZONE_SUFFIXES)
+                                    and not left_txt.endswith(_CJK_NON_ZONE_PREFIX_ENDINGS)
+                                    and not (look_k == 2 and chunk[0].slot == "ADMIN2" and chunk[0].text.endswith("市"))
+                                ):
+                                    zone_repaired.append(AddressSpan("POI_NOISE", chunk[0].start, chunk[-1].end, cand_txt))
+                                    notes.append(f"园区/市场合并校正: {'+'.join(c.text for c in chunk)}->POI_NOISE({cand_txt})")
+                                    merged_k = look_k
+                                    break
+                    if merged_k > 0:
+                        z_idx += merged_k
+                        continue
+
+                    # Also merge prefix + bare zone suffix (e.g. ROAD:金山 + ADMIN3:开发区 -> POI_NOISE:金山开发区)
                     if z_idx + 1 < len(hier_repaired):
                         sp_next = hier_repaired[z_idx + 1]
                         mergeable_left = sp.slot in ("ROAD", "POI_NOISE") or (
@@ -641,7 +803,49 @@ class AddressCotExecutor:
                     seen_town_z = True
                 z_idx += 1
 
-            repaired = zone_repaired
+            # Pass 1c: Absorb leading pure-CJK market/zone prefix separated by O-gap or spurious short span
+            # (e.g. TOWN:'文' + O:'田' + POI_NOISE:'蔬菜批发市场' -> POI_NOISE:'文田蔬菜批发市场')
+            zone_expanded: List[AddressSpan] = []
+            for sp in zone_repaired:
+                if (
+                    sp.slot == "POI_NOISE"
+                    and sp.text.endswith(_CJK_ZONE_SUFFIXES)
+                    and len(sp.text) <= 10
+                ):
+                    # Determine earliest safe boundary (after any protected preceding span)
+                    min_bound = 0
+                    pop_prev = False
+                    if zone_expanded:
+                        prev_sp = zone_expanded[-1]
+                        if (
+                            prev_sp.slot in ("TOWN", "ROAD", "RECIPIENT", "POI_NOISE")
+                            and len(prev_sp.text) <= 3
+                            and not prev_sp.text.endswith(_CJK_NON_ZONE_PREFIX_ENDINGS)
+                            and all("\u4e00" <= ch <= "\u9fff" for ch in prev_sp.text)
+                            and sp.start - prev_sp.start <= 4
+                            and all("\u4e00" <= ch <= "\u9fff" for ch in raw_text[prev_sp.start : sp.start])
+                        ):
+                            min_bound = prev_sp.start
+                            pop_prev = True
+                        else:
+                            min_bound = prev_sp.end
+                    scan = sp.start
+                    while (
+                        scan > min_bound
+                        and sp.start - scan < 4
+                        and "\u4e00" <= raw_text[scan - 1] <= "\u9fff"
+                    ):
+                        scan -= 1
+                    if scan < sp.start and (sp.end - scan) <= 14:
+                        if pop_prev and scan <= zone_expanded[-1].start:
+                            zone_expanded.pop()
+                        expanded_txt = raw_text[scan : sp.end]
+                        zone_expanded.append(AddressSpan("POI_NOISE", scan, sp.end, expanded_txt))
+                        notes.append(f"市场/园区前缀补全: {sp.text}->POI_NOISE({expanded_txt})")
+                        continue
+                zone_expanded.append(sp)
+
+            repaired = zone_expanded
         else:
             repaired = list(spans)
 
@@ -864,6 +1068,266 @@ class AddressCotExecutor:
                     rebuilt_all.append(AddressSpan(cur_sl, cur_st, cur_ed, raw_text[cur_st:cur_ed]))
                 repaired = rebuilt_all
 
+        # Pass 3b: Invalid pure-CJK / non-digit POSTCODE cleanup & neighbor merge + RECIPIENT form-key anchor
+        pc_cleaned: List[AddressSpan] = []
+        p_idx = 0
+        while p_idx < len(repaired):
+            sp = repaired[p_idx]
+            if sp.slot == "POSTCODE":
+                dm_cnt = sum(1 for ch in sp.text if ch.isdigit() or ch == "*")
+                if dm_cnt < 3:
+                    if (
+                        pc_cleaned
+                        and pc_cleaned[-1].end == sp.start
+                        and pc_cleaned[-1].slot in ("RECIPIENT", "TOWN", "ROAD", "ADMIN3", "POI_NOISE")
+                    ):
+                        prev = pc_cleaned.pop()
+                        merged = raw_text[prev.start : sp.end]
+                        pc_cleaned.append(AddressSpan(prev.slot, prev.start, sp.end, merged))
+                        notes.append(f"非法邮编回并前项: {prev.text}+{sp.text}->{prev.slot}({merged})")
+                        p_idx += 1
+                        continue
+                    if (
+                        p_idx + 1 < len(repaired)
+                        and sp.end == repaired[p_idx + 1].start
+                        and repaired[p_idx + 1].slot in ("RECIPIENT", "TOWN", "ROAD", "ADMIN3", "POI_NOISE")
+                    ):
+                        nxt = repaired[p_idx + 1]
+                        merged = raw_text[sp.start : nxt.end]
+                        pc_cleaned.append(AddressSpan(nxt.slot, sp.start, nxt.end, merged))
+                        notes.append(f"非法邮编回并后项: {sp.text}+{nxt.text}->{nxt.slot}({merged})")
+                        p_idx += 2
+                        continue
+                    notes.append(f"丢弃非法非数字邮编: {sp.text}")
+                    p_idx += 1
+                    continue
+            pc_cleaned.append(sp)
+            p_idx += 1
+        repaired = pc_cleaned
+
+        # Apply explicit RECIPIENT form-key hints (e.g. '收件人：杨志勇\n')
+        if form_key_hints and tokens:
+            recip_ranges: List[Tuple[int, int]] = []
+            for h_kind, h_st, h_ed in form_key_hints:
+                if h_kind != "RECIPIENT":
+                    continue
+                sub_raw = raw_text[h_st:h_ed]
+                ltrim = len(sub_raw) - len(sub_raw.lstrip())
+                rtrim = len(sub_raw) - len(sub_raw.rstrip())
+                ts = h_st + ltrim
+                te = h_ed - rtrim
+                val = raw_text[ts:te]
+                if 1 <= len(val) <= 30 and not any(c.isdigit() for c in val) and not val.endswith(_RECIPIENT_GEO_SUFFIXES):
+                    recip_ranges.append((ts, te))
+            if recip_ranges:
+                tok_tags_r = spans_to_bioes(tokens, repaired)
+                tok_slots_r: List[Optional[AddressSlot]] = [
+                    None if t == "O" else t.split("-", 1)[1]  # type: ignore[misc]
+                    for t in tok_tags_r
+                ]
+                changed_r = False
+                for ts, te in recip_ranges:
+                    idxs = [k for k, tk in enumerate(tokens) if tk.start >= ts and tk.end <= te]
+                    if idxs and any(tok_slots_r[k] != "RECIPIENT" for k in idxs):
+                        changed_r = True
+                        for k in idxs:
+                            tok_slots_r[k] = "RECIPIENT"
+                        notes.append(f"表单键锚定收件人: {raw_text[ts:te]}")
+                if changed_r:
+                    rebuilt_r: List[AddressSpan] = []
+                    cur_sl_r: Optional[AddressSlot] = None
+                    cur_st_r = -1
+                    cur_ed_r = -1
+                    for tk, sl in zip(tokens, tok_slots_r):
+                        if sl != cur_sl_r:
+                            if cur_sl_r is not None:
+                                rebuilt_r.append(AddressSpan(cur_sl_r, cur_st_r, cur_ed_r, raw_text[cur_st_r:cur_ed_r]))
+                            if sl is not None:
+                                cur_sl_r, cur_st_r, cur_ed_r = sl, tk.start, tk.end
+                            else:
+                                cur_sl_r = None
+                        elif sl is not None:
+                            cur_ed_r = tk.end
+                    if cur_sl_r is not None:
+                        rebuilt_r.append(AddressSpan(cur_sl_r, cur_st_r, cur_ed_r, raw_text[cur_st_r:cur_ed_r]))
+                    repaired = rebuilt_r
+
+        # Pass 3c: Drop spurious non-digit MOBILE/LANDLINE spans (merge CJK back into neighbor)
+        #          + recover truncated 3-char masked CJK RECIPIENT (e.g. '蒋*' + '志' -> '蒋*志')
+        phone_cleaned: List[AddressSpan] = []
+        pc_i = 0
+        while pc_i < len(repaired):
+            sp = repaired[pc_i]
+            if sp.slot == "MOBILE" and re.match(r"^\d{6}$", sp.text) and profile.dominant in ("zh_hans", "zh_hant", "mixed"):
+                phone_cleaned.append(AddressSpan("POSTCODE", sp.start, sp.end, sp.text))
+                notes.append(f"6位邮编防误判手机: MOBILE({sp.text})->POSTCODE")
+                pc_i += 1
+                continue
+            if sp.slot in ("MOBILE", "LANDLINE"):
+                has_dm = any(ch.isdigit() or ch == "*" for ch in sp.text)
+                if not has_dm:
+                    if (
+                        pc_i + 1 < len(repaired)
+                        and sp.end == repaired[pc_i + 1].start
+                        and repaired[pc_i + 1].slot in ("ROAD", "TOWN", "POI_NOISE", "ADMIN3")
+                    ):
+                        nxt = repaired[pc_i + 1]
+                        merged = raw_text[sp.start : nxt.end]
+                        phone_cleaned.append(AddressSpan(nxt.slot, sp.start, nxt.end, merged))
+                        notes.append(f"误判号码回并后项: {sp.text}+{nxt.text}->{nxt.slot}({merged})")
+                        pc_i += 2
+                        continue
+                    if (
+                        phone_cleaned
+                        and phone_cleaned[-1].end == sp.start
+                        and phone_cleaned[-1].slot in ("ROAD", "TOWN", "POI_NOISE", "ADMIN3", "RECIPIENT")
+                    ):
+                        prev = phone_cleaned.pop()
+                        merged = raw_text[prev.start : sp.end]
+                        phone_cleaned.append(AddressSpan(prev.slot, prev.start, sp.end, merged))
+                        notes.append(f"误判号码回并前项: {prev.text}+{sp.text}->{prev.slot}({merged})")
+                        pc_i += 1
+                        continue
+                    notes.append(f"丢弃非数字号码: {sp.text}")
+                    pc_i += 1
+                    continue
+            if (
+                sp.slot == "RECIPIENT"
+                and sp.text.endswith("*")
+                and len(sp.text) == 2
+                and sp.end < len(raw_text)
+                and "\u4e00" <= raw_text[sp.end] <= "\u9fff"
+                and (sp.end + 1 == len(raw_text) or raw_text[sp.end + 1] in (" ", "\t", "\n", ",", "，"))
+            ):
+                ext_txt = raw_text[sp.start : sp.end + 1]
+                if not ext_txt.endswith(_RECIPIENT_GEO_SUFFIXES):
+                    phone_cleaned.append(AddressSpan("RECIPIENT", sp.start, sp.end + 1, ext_txt))
+                    notes.append(f"脱敏姓名补全: {sp.text}->{ext_txt}")
+                    pc_i += 1
+                    continue
+            phone_cleaned.append(sp)
+            pc_i += 1
+        repaired = phone_cleaned
+
+        # Pass 3d: Registry-backed CN GB/T 2260 administrative prefix & town/rural/road boundary guard
+        if profile.dominant in ("zh_hans", "mixed") and tokens:
+            geo_start = 0
+            detail_start: Optional[int] = None
+            if form_key_hints:
+                for h_kind, h_st, h_ed in form_key_hints:
+                    if h_kind == "REGION":
+                        sub_r = raw_text[h_st:h_ed]
+                        geo_start = h_st + (len(sub_r) - len(sub_r.lstrip()))
+                    elif h_kind == "DETAIL":
+                        sub_d = raw_text[h_st:h_ed]
+                        detail_start = h_st + (len(sub_d) - len(sub_d.lstrip()))
+            else:
+                # If raw_text starts directly with a valid CN admin prefix (e.g. 石家庄市/天津/蒙通辽市), use geo_start=0
+                if self.gazetteer.match_cn_admin_prefix(raw_text, 0):
+                    geo_start = 0
+                else:
+                    # Otherwise, if there is a leading phone (MOBILE/LANDLINE) in the first 36 chars, start right after it
+                    lead_phone_end = 0
+                    for sp in repaired:
+                        if sp.slot in ("MOBILE", "LANDLINE") and sp.start <= 24:
+                            lead_phone_end = max(lead_phone_end, sp.end)
+                    if lead_phone_end > 0:
+                        geo_start = lead_phone_end
+                    else:
+                        for sp in repaired:
+                            if sp.slot in ("RECIPIENT", "MOBILE", "LANDLINE", "COUNTRY") and sp.start <= geo_start + 6:
+                                geo_start = max(geo_start, sp.end)
+                            else:
+                                break
+                    while geo_start < len(raw_text) and raw_text[geo_start] in (" ", "\t", "\n", ",", "，", ":", "："):
+                        geo_start += 1
+
+            admin_matches = self.gazetteer.match_cn_admin_prefix(raw_text, geo_start)
+            if admin_matches:
+                admin_end = admin_matches[-1][2]
+                existing_in_admin = [
+                    (s.slot, s.start, s.end, s.text)
+                    for s in repaired
+                    if s.start >= geo_start and s.end <= admin_end
+                ]
+                if existing_in_admin != admin_matches:
+                    kept_before = [s for s in repaired if s.end <= geo_start]
+                    kept_after = [s for s in repaired if s.start >= admin_end]
+                    admin_spans = [AddressSpan(sl, st, ed, tx) for sl, st, ed, tx in admin_matches]
+                    repaired = kept_before + admin_spans + kept_after
+                    notes.append(
+                        "国标区划前缀对齐: " + "/".join(f"{sl}:{tx}" for sl, _, _, tx in admin_matches)
+                    )
+
+                # Post-admin Town / Rural Village+Group / Road boundary alignment
+                post_pos = admin_end
+                # 1) Match clean town/street/township immediately after admin_end (on scan_text so 1:1 typos like 街到->街道 match)
+                m_town = re.match(r"([\u4e00-\u9fff]{1,6}(?:街道|苏木|镇|乡))", scan_text[post_pos:])
+                if m_town:
+                    t_txt = raw_text[post_pos : post_pos + len(m_town.group(1))]
+                    t_norm = m_town.group(1)
+                    if (
+                        not t_norm.endswith(_CJK_ZONE_SUFFIXES)
+                        and not any(rd in t_norm for rd in ("路", "大道", "大街", "公路", "胡同"))
+                        and not any(ch in t_norm for ch in ("区", "區", "县", "縣", "市"))
+                    ):
+                        t_st, t_ed = post_pos, post_pos + len(t_txt)
+                        cur_in_t = [s for s in repaired if s.start < t_ed and s.end > t_st]
+                        if not (len(cur_in_t) == 1 and cur_in_t[0].slot == "TOWN" and cur_in_t[0].start == t_st and cur_in_t[0].end == t_ed):
+                            kept_l = [s for s in repaired if s.end <= t_st]
+                            kept_r = [s for s in repaired if s.start >= t_ed]
+                            repaired = kept_l + [AddressSpan("TOWN", t_st, t_ed, t_txt)] + kept_r
+                            notes.append(f"镇街边界对齐: TOWN({t_txt})")
+                        post_pos = t_ed
+
+                # If multiline DETAIL form hint starts after post_pos, jump to detail_start for village/road alignment
+                detail_pos = detail_start if (detail_start is not None and detail_start >= post_pos) else post_pos
+
+                # 2) Match rural village + group/house number (e.g. 幸福村5组53号)
+                m_rural = re.match(r"([\u4e00-\u9fff]{1,5}村)(\d{1,3}组\d{1,4}号)", raw_text[detail_pos:])
+                if m_rural:
+                    v_txt = m_rural.group(1)
+                    g_txt = m_rural.group(2)
+                    v_st, v_ed = detail_pos, detail_pos + len(v_txt)
+                    g_st, g_ed = v_ed, v_ed + len(g_txt)
+                    cur_in_vg = [s for s in repaired if s.start < g_ed and s.end > v_st]
+                    if not (
+                        len(cur_in_vg) == 2
+                        and cur_in_vg[0].slot == "TOWN" and cur_in_vg[0].start == v_st and cur_in_vg[0].end == v_ed
+                        and cur_in_vg[1].slot == "HOUSE_NO" and cur_in_vg[1].start == g_st and cur_in_vg[1].end == g_ed
+                    ):
+                        kept_l = [s for s in repaired if s.end <= v_st]
+                        kept_r = [s for s in repaired if s.start >= g_ed]
+                        repaired = (
+                            kept_l
+                            + [AddressSpan("TOWN", v_st, v_ed, v_txt), AddressSpan("HOUSE_NO", g_st, g_ed, g_txt)]
+                            + kept_r
+                        )
+                        notes.append(f"农村村组边界对齐: TOWN({v_txt})+HOUSE_NO({g_txt})")
+                else:
+                    # 3) Repair split/mislabeled road at detail_pos (or right after a leading POI_NOISE dev-zone/park)
+                    road_pos = detail_pos
+                    for sp_z in repaired:
+                        if sp_z.slot == "POI_NOISE" and sp_z.start == detail_pos and sp_z.text.endswith(_CJK_ZONE_SUFFIXES):
+                            road_pos = sp_z.end
+                            break
+                    m_road = re.match(
+                        r"([\u4e00-\u9fff]{1,6}(?:大道|大街|公路|胡同|东路|西路|南路|北路|中路|东街|西街|南街|北街|中街|路|街))(?=\d|\*)",
+                        raw_text[road_pos:],
+                    )
+                    if m_road:
+                        r_txt = m_road.group(1)
+                        if not r_txt.endswith(_CJK_ZONE_SUFFIXES) and not any(
+                            ch in r_txt for ch in ("镇", "乡", "村", "市", "区", "县")
+                        ):
+                            r_st, r_ed = road_pos, road_pos + len(r_txt)
+                            cur_in_r = [s for s in repaired if s.start < r_ed and s.end > r_st]
+                            if not (len(cur_in_r) == 1 and cur_in_r[0].slot == "ROAD" and cur_in_r[0].start == r_st and cur_in_r[0].end == r_ed):
+                                kept_l = [s for s in repaired if s.end <= r_st]
+                                kept_r = [s for s in repaired if s.start >= r_ed]
+                                repaired = kept_l + [AddressSpan("ROAD", r_st, r_ed, r_txt)] + kept_r
+                                notes.append(f"路名边界对齐: ROAD({r_txt})")
+
         return repaired, notes
 
     def parse(
@@ -884,20 +1348,24 @@ class AddressCotExecutor:
         # =====================================================================
         t1 = time.perf_counter()
         step1_warnings: List[str] = []
+        form_key_hints: List[Tuple[str, int, int]] = []
         if self.enable_step1_denoise:
             norm_text = _to_halfwidth_1to1(raw_text)
             norm_text, typo_fixes = _repair_typos_1to1(norm_text)
             core_text, noise_span = _extract_trailing_noise_span(norm_text)
+            core_text, form_key_hints = _mask_form_keys_1to1(core_text)
             core_profile = detect_script_profile(core_text)
             case_fixed = False
             if core_profile.dominant == "en":
                 core_text, case_fixed = _normalize_en_case_1to1(core_text)
             summary1 = (
                 f"script={core_profile.dominant}, noise={'yes' if noise_span else 'no'}, "
-                f"typos={len(typo_fixes)}, case_norm={case_fixed}"
+                f"typos={len(typo_fixes)}, form_keys={len(form_key_hints)}, case_norm={case_fixed}"
             )
             if typo_fixes:
                 step1_warnings.append("错别字规范化: " + ", ".join(typo_fixes))
+            if form_key_hints:
+                step1_warnings.append(f"隔离表单键({len(form_key_hints)}项)")
             if noise_span is not None:
                 step1_warnings.append(f"剥离尾部噪声[{noise_span[0]}:{noise_span[1]}]")
         else:
@@ -1017,9 +1485,9 @@ class AddressCotExecutor:
         repair_notes: List[str] = []
         if self.enable_step3_repair:
             cur_spans, repair_notes = self._repair_spans_with_gazetteer(
-                raw_text, norm_text, tokens, cur_spans, core_profile
+                raw_text, norm_text, tokens, cur_spans, core_profile, form_key_hints
             )
-            if repair_notes:
+            if repair_notes or form_key_hints:
                 cur_tags = spans_to_bioes(tokens, cur_spans)
                 cur_spans = bioes_to_spans(raw_text, tokens, cur_tags)
                 cur_hver = self.gazetteer.verify_admin_hierarchy(cur_spans)
@@ -1066,15 +1534,31 @@ class AddressCotExecutor:
             if slot in fields:
                 slot_spans = [s for s in cur_spans if s.slot == slot]
                 chosen = slot_spans[0]
-                if len(slot_spans) > 1 and core_profile.dominant != "en":
-                    if slot == "ROAD":
+                if len(slot_spans) > 1:
+                    if slot == "ROAD" and core_profile.dominant != "en":
                         chosen = next(
                             (s for s in slot_spans if s.text.endswith(_CJK_ROAD_SUFFIXES)),
                             slot_spans[0],
                         )
-                    elif slot == "ADMIN3":
+                    elif slot == "ADMIN3" and core_profile.dominant != "en":
                         chosen = next(
                             (s for s in slot_spans if s.text not in _CJK_ZONE_BARE_SET),
+                            slot_spans[0],
+                        )
+                    elif slot == "HOUSE_NO":
+                        chosen = next(
+                            (s for s in slot_spans if any(c.isdigit() or c == "*" for c in s.text)),
+                            slot_spans[0],
+                        )
+                    elif slot == "POSTCODE":
+                        chosen = next(
+                            (s for s in slot_spans if sum(1 for c in s.text if c.isdigit() or c == "*") >= 3),
+                            slot_spans[0],
+                        )
+                    elif slot == "RECIPIENT" and form_key_hints:
+                        rec_hints = [(hs, he) for hk, hs, he in form_key_hints if hk == "RECIPIENT"]
+                        chosen = next(
+                            (s for s in slot_spans if any(s.start >= hs and s.end <= he for hs, he in rec_hints)),
                             slot_spans[0],
                         )
                 val_for_norm = norm_text[chosen.start : chosen.end] if len(norm_text) == len(raw_text) else chosen.text

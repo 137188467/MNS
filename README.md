@@ -13,10 +13,10 @@ MNS 是一个 CPU 优先的多专家神经网络协作系统（已升级至 **MN
 - **不可变知识包与双向防线**：`KnowledgePacket` 支持 SHA-256 规范摘要（内容完整性）与 RFC 8032 Ed25519 非对称签名（发送者身份认证）；接收端按 Copy-on-Write 副本训练 + 门禁验证，未达标自动零漂移回滚。
 - **稀疏多专家联合推理**：基于独立校准集自动选择门控温度，支持 `fixed_weight`、`soft_gating`、`top1_gating`、`top2_gating` 策略，常规单语地址仅激活 1 个专家。
 - **4 步结构化地址思维链（CoT）**：
-  1. `step_1_normalize_denoise`：全角转半角（含 `＊→*`）、错别字 1:1 规范化、英文全大写/全小写恢复、纯快递备注剥离（收件人与电话不再剥入噪声，直接进入 13 槽位端到端标注）；
-  2. `step_2_draft_tagging`：112 维特征（含 `mask` 脱敏词元与虚拟号/700/95013/固话/姓氏特征）+ 多专家稀疏神经序列标注 + Viterbi 100% 合法 53 类 BIOES 解码；
-  3. `step_3_verify_repair_backtrack`：行政区划与 8 国邮编校验、县级市与街道后园区/开发区残差纠错、号码边界与防误杀护栏（防虚拟号/固话分机截断，防 `700号`/`400号`/`林和街道`/ZIP+4 误判）、故障主专家自动步级回溯；
-  4. `step_4_standardize_output`：13 槽位标准化 JSON（统一 `-` 分机连接、保留 `*` 脱敏信息、缺省省市补全、香港中英双语路名映射）与完整推理轨迹输出。
+  1. `step_1_normalize_denoise`：全角转半角（含 `＊→*`）、错别字 1:1 规范化、英文全大写/全小写恢复、多行电商键值对表单键 1:1 等长掩码与槽位提示（`收件人：` / `手机号码：` / `所在地区：` / `详细地址：` 等）、纯快递备注剥离；
+  2. `step_2_draft_tagging`：112 维特征（含 `mask` 脱敏词元、市场/棚档词元、非行政“市”防误杀与虚拟号/700/95013/固话/姓氏特征）+ 多专家稀疏神经序列标注 + Viterbi 100% 合法 53 类 BIOES 解码；
+  3. `step_3_verify_repair_backtrack`：行政区划与 8 国邮编校验、**GB/T 2260 `adcode` 解析与同名区县多信号消歧（省市/邮编前缀/固话区号/诚实歧义候选）**、直筒子市（中山/东莞/儋州/嘉峪关）`ADMIN2→TOWN` 纠偏、县级市与市场/开发区合并校正、伪非数字 `POSTCODE` 回收与号码防误杀护栏、故障主专家自动步级回溯；
+  4. `step_4_standardize_output`：13 槽位标准化 JSON（含多候选优先级择优、统一 `-` 分机连接、保留 `*` 脱敏信息、缺省省市补全、GB/T 2260 `adcode`、香港中英双语路名映射）与完整推理轨迹输出。
 - **浏览器实验台 + HTTP/JSON 批量服务**：支持浏览器「地址解析」页本地秒级加载 Python 导出的 Ed25519 签名快照（Python ↔ TypeScript 预测 100% 一致），也支持独立部署 Python HTTP/JSON 服务。
 
 ---
@@ -43,6 +43,7 @@ src/mns/                              MLP、多专家推理、CoT、地址标注
 src/components/                       拓扑、数据、遥测、溯源、自动化测试与「地址解析」交互视图
 mns_py/                               Python MNS 引擎、地址 M0–M7、HTTP 服务与 pytest 套件
 data/address_gazetteer.json           简/繁/英行政区划、邮编、双语路名与联系人共享字典（Py/TS 单一事实源）
+data/cn_adcode_registry.json          中国 GB/T 2260 行政区划 adcode、邮编前缀、固话区号与同名区县消歧表（Py/TS 共享）
 data/address_dataset/                 持久化落盘的 v2 13 槽位训练集（train/calibration/holdout/custom_train.jsonl + manifest.json）
 public/mns_working_principle.html     MNS 2.0 交互式工作原理图（纯静态零依赖，可本地直开或随 Vite 访问）
 public/assets/mns_working_principle.svg  MNS 2.0 工作原理静态矢量图（用于 README 直接渲染）
@@ -495,6 +496,7 @@ Python 测试在 NumPy 不可用时会自动缩小样本规模并走纯 Python �
 ## 相关资料
 
 - [MNS 2.0 交互式工作原理图（HTML）](public/mns_working_principle.html) / [静态全景矢量图（SVG）](public/assets/mns_working_principle.svg)
+- [商业化落地与后续优化计划（P0–P2 & 真实表单热修清单）](COMMERCIAL_ROADMAP.md)
 - [简 / 繁 / 英地址识别与解析总实施计划](ROADMAP_ADDRESS_MNS.md)
 - [MNS 结构化思维链（CoT Phase 1–3）实验报告](MNS_CoT_思维链实验报告.md)
 - [MNS 0.5 实验结果与阶段总结](MNS_0.5_实验结果与阶段总结.md)
