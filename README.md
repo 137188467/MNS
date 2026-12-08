@@ -496,6 +496,7 @@ Python 测试在 NumPy 不可用时会自动缩小样本规模并走纯 Python �
 ## 相关资料
 
 - [MNS 2.0 交互式工作原理图（HTML）](public/mns_working_principle.html) / [静态全景矢量图（SVG）](public/assets/mns_working_principle.svg)
+- [纯 CPU · 超低内存（< 250 MB）商业级识别率重构方案（MNS Sparse-CRF 3.0）](COMMERCIAL_ACCURACY_PLAN.md)
 - [商业化落地与后续优化计划（P0–P2 & 真实表单热修清单）](COMMERCIAL_ROADMAP.md)
 - [简 / 繁 / 英地址识别与解析总实施计划](ROADMAP_ADDRESS_MNS.md)
 - [MNS 结构化思维链（CoT Phase 1–3）实验报告](MNS_CoT_思维链实验报告.md)

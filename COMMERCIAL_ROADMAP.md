@@ -79,6 +79,7 @@
 
 ## 三、关联文档
 
+- [纯 CPU · 超低内存（< 250 MB）商业级识别率重构方案（MNS Sparse-CRF 3.0）](COMMERCIAL_ACCURACY_PLAN.md)
 - [中国全量行政区划地址识别压测方案与执行手册](CN_ALL_REGIONS_BENCHMARK_PLAN.md)
 - [简 / 繁 / 英地址识别 M0–M7 实施总计划](ROADMAP_ADDRESS_MNS.md)
 - [项目说明与快速上手](README.md)
