@@ -1,0 +1,82 @@
+{
+  "tag": "commercial_v2_final",
+  "seed": 7,
+  "poolSource": "/app/applet/data/address_dataset/holdout.jsonl",
+  "poolSize": 64,
+  "syntheticHoldout": {
+    "sampleCount": 224,
+    "macroF1": 0.9667,
+    "microF1": 0.9702,
+    "fullAddressEm": 0.8616,
+    "tokenAccuracy": 0.9833
+  },
+  "separatorRobustness": {
+    "avg11Em": 0.8238,
+    "avgNonWhitespace8Em": 0.8222,
+    "bySeparatorOriginal": {
+      "space": 0.8281,
+      "newline": 0.8281,
+      "tab": 0.8281,
+      "zh_comma": 0.8281,
+      "en_comma": 0.8281,
+      "semicolon": 0.8281,
+      "pipe": 0.8281,
+      "dunhao": 0.8281,
+      "slash": 0.8281,
+      "spaced_hyphen": 0.8281,
+      "tight": 0.7812,
+      "mixed_sep": 0.8281,
+      "fullwidth_mix": 0.8281
+    },
+    "bySeparatorReversed": {
+      "space": 0.8281,
+      "newline": 0.8281,
+      "tab": 0.8281,
+      "zh_comma": 0.8281,
+      "en_comma": 0.8281,
+      "semicolon": 0.8281,
+      "pipe": 0.8281,
+      "dunhao": 0.8281,
+      "slash": 0.8281,
+      "spaced_hyphen": 0.8281,
+      "tight": 0.4375
+    }
+  },
+  "fieldOrderRobustness": {
+    "originalSpaceEm": 0.8281,
+    "reversedSpaceEm": 0.8281,
+    "reversedAll11AvgEm": 0.7926,
+    "randomPerm3Trials": [
+      0.8281,
+      0.8281,
+      0.8281
+    ],
+    "randomPermAvgEm": 0.8281
+  },
+  "formKeyRobustness": {
+    "spacedFormKeysEm": 0.8281,
+    "tightFormKeysEm": 0.8281
+  },
+  "realGoldenV0": {
+    "available": true,
+    "path": "/app/applet/data/eval/real_golden_v0.jsonl",
+    "sampleCount": 48,
+    "fullEm": 0.9792,
+    "fourElementAccuracy": 1.0,
+    "perElementAccuracy": {
+      "recipient": 1.0,
+      "phone": 1.0,
+      "admin": 1.0,
+      "detail": 1.0
+    },
+    "avgLatencyMs": 26.5443,
+    "p99LatencyMs": 35.6255,
+    "sampleFailures": []
+  },
+  "latencyMs": {
+    "avg": 25.0717,
+    "p50": 18.3234,
+    "p95": 54.6336,
+    "p99": 103.3706
+  }
+}

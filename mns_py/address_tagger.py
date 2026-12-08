@@ -252,11 +252,125 @@ _CONT_PAIRS = tuple(
 )
 
 
-def viterbi_decode_bioes(probs_seq: Sequence[Sequence[float]]) -> List[str]:
+_EN_DOT_ABBR_PREFIXES = frozenset({
+    "st", "ave", "rd", "blvd", "dr", "ln", "apt", "ste", "fl", "no", "ext",
+    "mr", "ms", "mrs", "mt", "ft", "n", "s", "e", "w", "ne", "nw", "se", "sw",
+})
+
+
+def compute_decode_constraints(
+    tokens: Sequence[AddressToken],
+    boundary_after: Optional[Sequence[bool]] = None,
+) -> Tuple[List[bool], List[bool]]:
+    """
+    Phase 1.2 decoding constraints (zero weight change):
+      1. `force_o_mask[t]`: residual non-connector `punct` tokens are forced to `O`.
+         Preserves intra-entity connectors (`-`/`#`/`/` between digits/masks, `+` before digits,
+         `.` after English abbreviations or between digits, `(`/`)` around 3-digit US/CA area codes).
+      2. `hard_boundary_before[t]`: True when a hard separator occurred between tokens[t-1] and
+         tokens[t], preventing any entity from crossing a hard separator (`I-*` / `E-*` forbidden).
+    """
+    n = len(tokens)
+    force_o = [False] * n
+    hard_before = [False] * n
+
+    for i, tok in enumerate(tokens):
+        if i > 0 and boundary_after is not None:
+            prev_end = tokens[i - 1].end
+            cur_start = tok.start
+            lo = max(0, prev_end - 1)
+            hi = min(len(boundary_after), max(cur_start, prev_end))
+            for pos in range(lo, hi):
+                if boundary_after[pos]:
+                    hard_before[i] = True
+                    break
+
+        if tok.kind != "punct":
+            continue
+
+        prev_tok = tokens[i - 1] if i > 0 else None
+        next_tok = tokens[i + 1] if i + 1 < n else None
+        ch = tok.text
+
+        keep_punct = False
+        if ch == "-":
+            if (
+                prev_tok is not None
+                and next_tok is not None
+                and prev_tok.kind in ("digit", "mask")
+                and next_tok.kind in ("digit", "mask")
+            ):
+                keep_punct = True
+        elif ch == "#":
+            if (
+                prev_tok is not None
+                and next_tok is not None
+                and prev_tok.kind in ("digit", "mask")
+                and next_tok.kind in ("digit", "mask")
+            ):
+                keep_punct = True
+        elif ch == "/":
+            if (
+                prev_tok is not None
+                and next_tok is not None
+                and prev_tok.kind == "digit"
+                and next_tok.kind == "digit"
+            ):
+                keep_punct = True
+        elif ch == "+":
+            if next_tok is not None and next_tok.kind == "digit":
+                keep_punct = True
+        elif ch == ".":
+            if (
+                prev_tok is not None
+                and prev_tok.kind == "alpha"
+                and prev_tok.text.lower() in _EN_DOT_ABBR_PREFIXES
+            ):
+                keep_punct = True
+            elif (
+                prev_tok is not None
+                and next_tok is not None
+                and prev_tok.kind == "digit"
+                and next_tok.kind == "digit"
+            ):
+                keep_punct = True
+        elif ch in ("(", ")", "（", "）", "【", "】", "[", "]"):
+            keep_punct = True
+        elif ch in (":", "："):
+            if i >= 2 and (tokens[i - 2].text + tokens[i - 1].text) in (
+                "备注", "備註", "留言", "说明", "說明", "提示",
+            ):
+                keep_punct = True
+        elif ch in (",", "，"):
+            if (
+                prev_tok is not None
+                and next_tok is not None
+                and prev_tok.kind in ("digit", "mask")
+                and next_tok.kind in ("digit", "mask")
+                and 3 <= len(next_tok.text) <= 6
+            ):
+                keep_punct = True
+
+        if not keep_punct:
+            force_o[i] = True
+
+    return force_o, hard_before
+
+
+def viterbi_decode_bioes(
+    probs_seq: Sequence[Sequence[float]],
+    *,
+    force_o_mask: Optional[Sequence[bool]] = None,
+    hard_boundary_before: Optional[Sequence[bool]] = None,
+) -> List[str]:
     """
     Constrained Viterbi decoder over token probability distributions.
     Guarantees 100% structurally valid BIOES sequences (no orphan I-/E- or unclosed B-/I-).
     O(T * |tags|) fast path exploiting shared closed-state predecessors for O/B/S tags.
+    Optionally enforces:
+      - `force_o_mask[t] == True`: forces token `t` to tag `O` (non-O emissions set to -inf).
+      - `hard_boundary_before[t] == True`: forbids `I-*` / `E-*` at token `t` so entities cannot
+        cross hard separators.
     """
     t_len = len(probs_seq)
     if t_len == 0:
@@ -270,16 +384,22 @@ def viterbi_decode_bioes(probs_seq: Sequence[Sequence[float]]) -> List[str]:
 
     p0_row = probs_seq[0]
     dp0 = dp[0]
+    force_o_0 = bool(force_o_mask[0]) if force_o_mask is not None and len(force_o_mask) > 0 else False
     for c in range(num_tags):
-        if _START_OK[c]:
-            pv = float(p0_row[c])
-            dp0[c] = _log(pv if pv > 1e-9 else 1e-9)
+        if not _START_OK[c]:
+            continue
+        if force_o_0 and c != 0:
+            continue
+        pv = float(p0_row[c])
+        dp0[c] = _log(pv if pv > 1e-9 else 1e-9)
 
     for t in range(1, t_len):
         prev_dp = dp[t - 1]
         cur_dp = dp[t]
         cur_bp = backptr[t]
         probs_t = probs_seq[t]
+        f_o = bool(force_o_mask[t]) if force_o_mask is not None and t < len(force_o_mask) else False
+        h_b = bool(hard_boundary_before[t]) if hard_boundary_before is not None and t < len(hard_boundary_before) else False
 
         best_closed_score = neg_inf
         best_closed_prev = -1
@@ -290,21 +410,28 @@ def viterbi_decode_bioes(probs_seq: Sequence[Sequence[float]]) -> List[str]:
                 best_closed_prev = p
 
         for c in range(num_tags):
+            if f_o and c != 0:
+                continue
+            if h_b and not _START_OK[c]:
+                continue
             pv = float(probs_t[c])
             emit = _log(pv if pv > 1e-9 else 1e-9)
             if _START_OK[c]:
-                cur_dp[c] = best_closed_score + emit
-                cur_bp[c] = best_closed_prev
+                if best_closed_score > neg_inf * 0.5:
+                    cur_dp[c] = best_closed_score + emit
+                    cur_bp[c] = best_closed_prev
             else:
                 p_a, p_b = _CONT_PAIRS[c]
                 s_a = prev_dp[p_a]
                 s_b = prev_dp[p_b]
                 if s_b > s_a:
-                    cur_dp[c] = s_b + emit
-                    cur_bp[c] = p_b
+                    if s_b > neg_inf * 0.5:
+                        cur_dp[c] = s_b + emit
+                        cur_bp[c] = p_b
                 else:
-                    cur_dp[c] = s_a + emit
-                    cur_bp[c] = p_a
+                    if s_a > neg_inf * 0.5:
+                        cur_dp[c] = s_a + emit
+                        cur_bp[c] = p_a
 
     best_last = 0
     best_last_score = neg_inf
@@ -319,6 +446,8 @@ def viterbi_decode_bioes(probs_seq: Sequence[Sequence[float]]) -> List[str]:
     for t in range(t_len - 1, -1, -1):
         path_ids[t] = cur
         cur = backptr[t][cur] if t > 0 else 0
+        if cur < 0:
+            cur = 0
 
     return [ID_TO_TAG[cid] for cid in path_ids]
 
@@ -463,7 +592,14 @@ class AddressSequenceTagger:
         probs = self._mlp.predict_proba_batch(feats)
         return tokens, probs
 
-    def parse(self, text: str, *, use_viterbi: bool = True) -> AddressParseResult:
+    def parse(
+        self,
+        text: str,
+        *,
+        use_viterbi: bool = True,
+        force_o_mask: Optional[Sequence[bool]] = None,
+        hard_boundary_before: Optional[Sequence[bool]] = None,
+    ) -> AddressParseResult:
         t0 = time.perf_counter()
         profile = detect_script_profile(text)
         tokens, probs = self.predict_token_probs(text)
@@ -480,7 +616,11 @@ class AddressSequenceTagger:
             )
 
         if use_viterbi:
-            tags = viterbi_decode_bioes(probs)
+            tags = viterbi_decode_bioes(
+                probs,
+                force_o_mask=force_o_mask,
+                hard_boundary_before=hard_boundary_before,
+            )
         else:
             tags = [
                 ID_TO_TAG[max(range(len(p)), key=lambda c: p[c])] for p in probs

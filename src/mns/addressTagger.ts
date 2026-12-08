@@ -256,30 +256,183 @@ const PREV_ALLOWED: number[][] = BIOES_TAGS.map((nextT) => {
   return allowed;
 });
 
-export function viterbiDecodeBioes(probsSeq: ReadonlyArray<readonly number[]>): string[] {
+const EN_DOT_ABBR_PREFIXES = new Set([
+  'st',
+  'ave',
+  'rd',
+  'blvd',
+  'dr',
+  'ln',
+  'apt',
+  'ste',
+  'fl',
+  'no',
+  'ext',
+  'mr',
+  'ms',
+  'mrs',
+  'mt',
+  'ft',
+  'n',
+  's',
+  'e',
+  'w',
+  'ne',
+  'nw',
+  'se',
+  'sw',
+]);
+
+export function computeDecodeConstraints(
+  tokens: readonly AddressToken[],
+  boundaryAfter?: readonly boolean[] | null
+): { forceOMask: boolean[]; hardBoundaryBefore: boolean[] } {
+  const n = tokens.length;
+  const forceOMask = new Array<boolean>(n).fill(false);
+  const hardBoundaryBefore = new Array<boolean>(n).fill(false);
+
+  for (let i = 0; i < n; i++) {
+    const tok = tokens[i];
+    if (i > 0 && boundaryAfter) {
+      const prevEnd = tokens[i - 1].end;
+      const curStart = tok.start;
+      const lo = Math.max(0, prevEnd - 1);
+      const hi = Math.min(boundaryAfter.length, Math.max(curStart, prevEnd));
+      for (let pos = lo; pos < hi; pos++) {
+        if (boundaryAfter[pos]) {
+          hardBoundaryBefore[i] = true;
+          break;
+        }
+      }
+    }
+
+    if (tok.kind !== 'punct') continue;
+
+    const prevTok = i > 0 ? tokens[i - 1] : null;
+    const nextTok = i + 1 < n ? tokens[i + 1] : null;
+    const ch = tok.text;
+
+    let keepPunct = false;
+    if (ch === '-') {
+      if (
+        prevTok &&
+        nextTok &&
+        (prevTok.kind === 'digit' || prevTok.kind === 'mask') &&
+        (nextTok.kind === 'digit' || nextTok.kind === 'mask')
+      ) {
+        keepPunct = true;
+      }
+    } else if (ch === '#') {
+      if (
+        prevTok &&
+        nextTok &&
+        (prevTok.kind === 'digit' || prevTok.kind === 'mask') &&
+        (nextTok.kind === 'digit' || nextTok.kind === 'mask')
+      ) {
+        keepPunct = true;
+      }
+    } else if (ch === '/') {
+      if (prevTok && nextTok && prevTok.kind === 'digit' && nextTok.kind === 'digit') {
+        keepPunct = true;
+      }
+    } else if (ch === '+') {
+      if (nextTok && nextTok.kind === 'digit') {
+        keepPunct = true;
+      }
+    } else if (ch === '.') {
+      if (prevTok && prevTok.kind === 'alpha' && EN_DOT_ABBR_PREFIXES.has(prevTok.text.toLowerCase())) {
+        keepPunct = true;
+      } else if (prevTok && nextTok && prevTok.kind === 'digit' && nextTok.kind === 'digit') {
+        keepPunct = true;
+      }
+    } else if (
+      ch === '(' ||
+      ch === ')' ||
+      ch === '（' ||
+      ch === '）' ||
+      ch === '【' ||
+      ch === '】' ||
+      ch === '[' ||
+      ch === ']'
+    ) {
+      keepPunct = true;
+    } else if (ch === ':' || ch === '：') {
+      if (i >= 2) {
+        const cue2 = tokens[i - 2].text + tokens[i - 1].text;
+        if (
+          cue2 === '备注' ||
+          cue2 === '備註' ||
+          cue2 === '留言' ||
+          cue2 === '说明' ||
+          cue2 === '說明' ||
+          cue2 === '提示'
+        ) {
+          keepPunct = true;
+        }
+      }
+    } else if (ch === ',' || ch === '，') {
+      if (
+        prevTok &&
+        nextTok &&
+        (prevTok.kind === 'digit' || prevTok.kind === 'mask') &&
+        (nextTok.kind === 'digit' || nextTok.kind === 'mask') &&
+        nextTok.text.length >= 3 &&
+        nextTok.text.length <= 6
+      ) {
+        keepPunct = true;
+      }
+    }
+
+    if (!keepPunct) {
+      forceOMask[i] = true;
+    }
+  }
+
+  return { forceOMask, hardBoundaryBefore };
+}
+
+export function viterbiDecodeBioes(
+  probsSeq: ReadonlyArray<readonly number[]>,
+  options?: {
+    forceOMask?: readonly boolean[] | null;
+    hardBoundaryBefore?: readonly boolean[] | null;
+  }
+): string[] {
   const tLen = probsSeq.length;
   if (tLen === 0) return [];
   const numTags = BIOES_TAGS.length;
   const negInf = -1e18;
+  const forceOMask = options?.forceOMask ?? null;
+  const hardBoundaryBefore = options?.hardBoundaryBefore ?? null;
 
   const dp: number[][] = Array.from({ length: tLen }, () => new Array(numTags).fill(negInf));
   const backptr: number[][] = Array.from({ length: tLen }, () => new Array(numTags).fill(-1));
 
+  const forceO0 = forceOMask !== null && forceOMask.length > 0 ? Boolean(forceOMask[0]) : false;
   for (let c = 0; c < numTags; c++) {
-    if (START_OK[c]) {
-      dp[0][c] = Math.log(Math.max(1e-9, probsSeq[0][c]));
-    }
+    if (!START_OK[c]) continue;
+    if (forceO0 && c !== 0) continue;
+    dp[0][c] = Math.log(Math.max(1e-9, probsSeq[0][c]));
   }
 
   for (let t = 1; t < tLen; t++) {
+    const fO = forceOMask !== null && t < forceOMask.length ? Boolean(forceOMask[t]) : false;
+    const hB =
+      hardBoundaryBefore !== null && t < hardBoundaryBefore.length
+        ? Boolean(hardBoundaryBefore[t])
+        : false;
     for (let c = 0; c < numTags; c++) {
+      if (fO && c !== 0) continue;
+      if (hB && !START_OK[c]) continue;
       const emit = Math.log(Math.max(1e-9, probsSeq[t][c]));
       let bestScore = negInf;
       let bestPrev = -1;
       const allowed = PREV_ALLOWED[c];
       for (let k = 0; k < allowed.length; k++) {
         const p = allowed[k];
-        const cand = dp[t - 1][p] + emit;
+        const prevV = dp[t - 1][p];
+        if (prevV <= negInf * 0.5) continue;
+        const cand = prevV + emit;
         if (cand > bestScore) {
           bestScore = cand;
           bestPrev = p;
@@ -304,6 +457,7 @@ export function viterbiDecodeBioes(probsSeq: ReadonlyArray<readonly number[]>): 
   for (let t = tLen - 1; t >= 0; t--) {
     pathIds[t] = cur;
     cur = t > 0 ? backptr[t][cur] : 0;
+    if (cur < 0) cur = 0;
   }
   return pathIds.map((id) => ID_TO_TAG[id]);
 }
@@ -450,7 +604,14 @@ export class AddressSequenceTagger {
     return { tokens, probs };
   }
 
-  public parse(text: string, useViterbi = true): AddressParseResult {
+  public parse(
+    text: string,
+    useViterbi = true,
+    constraints?: {
+      forceOMask?: readonly boolean[] | null;
+      hardBoundaryBefore?: readonly boolean[] | null;
+    }
+  ): AddressParseResult {
     const t0 = performance.now();
     const scriptProfile = detectScriptProfile(text);
     const { tokens, probs } = this.predictTokenProbs(text);
@@ -468,7 +629,7 @@ export class AddressSequenceTagger {
     }
 
     const tags = useViterbi
-      ? viterbiDecodeBioes(probs)
+      ? viterbiDecodeBioes(probs, constraints)
       : probs.map((p) => {
           let best = 0;
           for (let c = 1; c < p.length; c++) if (p[c] > p[best]) best = c;

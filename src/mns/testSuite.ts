@@ -2063,6 +2063,102 @@ export function buildMnsTestTasks(): Array<{ id: string; name: string; run: () =
           }
         ),
     },
+    {
+      id: 'test_address_commercial_robustness_phase1_phase2',
+      name: '地址识别商用鲁棒性 (Phase 1+2)：多分隔符/紧贴表单键/乱序重排/直辖市与园区修复及偏移回映',
+      run: () =>
+        measureTest(
+          'test_address_commercial_robustness_phase1_phase2',
+          '地址识别商用鲁棒性 (Phase 1+2)：多分隔符/紧贴表单键/乱序重排/直辖市与园区修复及偏移回映',
+          '地址识别 M7',
+          () => {
+            const ds = buildM2AddressDataset({
+              seed: 202604,
+              trainPerScript: 75,
+              calPerScript: 20,
+              holdoutPerScript: 25,
+            });
+            const experts: AddressSequenceTagger[] = [];
+            const scripts = ['zh_hans', 'zh_hant', 'en', 'mixed'] as const;
+            scripts.forEach((sc, idx) => {
+              const t = new AddressSequenceTagger({
+                expertId: `expert_rob_${sc}`,
+                scriptSpecialty: sc,
+                hiddenDim: 56,
+                seed: 202604 + idx * 17,
+              });
+              t.train(
+                ds.train.filter((r) => r.example.script === sc).map((r) => r.example),
+                { epochs: 22, batchSize: 32, learningRate: 0.015, seed: 202604 + idx * 17 }
+              );
+              experts.push(t);
+            });
+            const eng = new AddressMultiExpertEngine({ experts });
+            eng.calibrate(ds.calibration);
+            const cot = new AddressCotExecutor({ engine: eng });
+
+            const seps = [' ', '，', ',', '；', '|', '、', '/', ' - ', '\n'];
+            const blocks = ['林晓明', '13812345678', '广东省深圳市南山区', '粤海街道高新南一道18号A座302室'];
+            const base = cot.parse(blocks.join(' '));
+            const sigOf = (r: ReturnType<AddressCotExecutor['parse']>) =>
+              [
+                r.standardizedFields.RECIPIENT,
+                r.standardizedFields.MOBILE,
+                r.standardizedFields.ADMIN1,
+                r.standardizedFields.ADMIN2,
+                r.standardizedFields.ADMIN3,
+                r.standardizedFields.ROAD,
+                r.standardizedFields.HOUSE_NO,
+              ].join('|');
+            const baseSig = sigOf(base);
+
+            let sepAllOk = true;
+            let revAllOk = true;
+            let offsetAllOk = true;
+            const checkOffsets = (txt: string, r: ReturnType<AddressCotExecutor['parse']>) => {
+              let prevEnd = -1;
+              for (const sp of r.spans) {
+                if (sp.start < 0 || sp.end > txt.length || sp.start >= sp.end) return false;
+                if (txt.slice(sp.start, sp.end) !== sp.text) return false;
+                if (sp.start < prevEnd) return false;
+                prevEnd = sp.end;
+              }
+              return true;
+            };
+
+            for (const sep of seps) {
+              const fwdTxt = blocks.join(sep);
+              const fwdRes = cot.parse(fwdTxt);
+              if (sigOf(fwdRes) !== baseSig) sepAllOk = false;
+              if (!checkOffsets(fwdTxt, fwdRes)) offsetAllOk = false;
+
+              const revTxt = [...blocks].reverse().join(sep);
+              const revRes = cot.parse(revTxt);
+              if (sigOf(revRes) !== baseSig) revAllOk = false;
+              if (!checkOffsets(revTxt, revRes)) offsetAllOk = false;
+            }
+
+            const tightFkTxt =
+              '收件人：林晓明联系电话：13812345678所在地区：广东省深圳市南山区详细地址：粤海街道高新南一道18号A座302室';
+            const tightFkRes = cot.parse(tightFkTxt);
+            const tightFkOk = sigOf(tightFkRes) === baseSig && checkOffsets(tightFkTxt, tightFkRes);
+
+            const bjRes = cot.parse('王刚，13811112222，北京市海淀区中关村街道中关村大街27号');
+            const bjOk =
+              bjRes.standardizedFields.ADMIN2 === '北京市' &&
+              bjRes.standardizedFields.ADMIN3 === '海淀区' &&
+              bjRes.standardizedFields.RECIPIENT === '王刚';
+
+            const passed = sepAllOk && revAllOk && offsetAllOk && tightFkOk && bjOk;
+            return {
+              passed,
+              expected: '9种分隔符正向/逆序 100% 一致、紧贴表单键正确切分、直辖市无误降级、所有预测 Span 精确回映原文偏移',
+              actual: `sep=${sepAllOk}, rev=${revAllOk}, offset=${offsetAllOk}, tightFk=${tightFkOk}, bj=${bjOk}`,
+              detail: `baseSig=${baseSig}`,
+            };
+          }
+        ),
+    },
   ];
 }
 
