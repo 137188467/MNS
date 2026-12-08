@@ -446,6 +446,9 @@ class AddressMultiExpertEngine:
         text: str,
         strategy: AddressInferenceStrategy = "top2_gating",
         use_viterbi: bool = True,
+        *,
+        force_o_mask: Optional[Sequence[bool]] = None,
+        hard_boundary_before: Optional[Sequence[bool]] = None,
     ) -> AddressJointPrediction:
         if self.calibration is None:
             raise ValueError("请先调用 calibrate() 或 load_calibration() 再进行联合推理。")
@@ -482,7 +485,11 @@ class AddressMultiExpertEngine:
                 fused_probs.append(row)
 
         if use_viterbi:
-            tags = viterbi_decode_bioes(fused_probs)
+            tags = viterbi_decode_bioes(
+                fused_probs,
+                force_o_mask=force_o_mask,
+                hard_boundary_before=hard_boundary_before,
+            )
         else:
             tags = [BIOES_TAGS[max(range(num_classes), key=lambda c: p[c])] for p in fused_probs]
 

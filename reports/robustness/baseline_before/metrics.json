@@ -1,0 +1,964 @@
+{
+  "tag": "baseline_before",
+  "seed": 7,
+  "poolSource": "/app/applet/data/address_dataset/holdout.jsonl",
+  "poolSize": 64,
+  "syntheticHoldout": {
+    "sampleCount": 224,
+    "macroF1": 0.9593,
+    "microF1": 0.9678,
+    "fullAddressEm": 0.8527,
+    "tokenAccuracy": 0.9818
+  },
+  "separatorRobustness": {
+    "avg11Em": 0.6278,
+    "avgNonWhitespace8Em": 0.5762,
+    "bySeparatorOriginal": {
+      "space": 0.7656,
+      "newline": 0.7656,
+      "tab": 0.7656,
+      "zh_comma": 0.6094,
+      "en_comma": 0.6094,
+      "semicolon": 0.6562,
+      "pipe": 0.6406,
+      "dunhao": 0.6406,
+      "slash": 0.6406,
+      "spaced_hyphen": 0.0625,
+      "tight": 0.75,
+      "mixed_sep": 0.5781,
+      "fullwidth_mix": 0.0
+    },
+    "bySeparatorReversed": {
+      "space": 0.4219,
+      "newline": 0.4219,
+      "tab": 0.4219,
+      "zh_comma": 0.2812,
+      "en_comma": 0.2812,
+      "semicolon": 0.4531,
+      "pipe": 0.3125,
+      "dunhao": 0.4688,
+      "slash": 0.375,
+      "spaced_hyphen": 0.0,
+      "tight": 0.4219
+    }
+  },
+  "fieldOrderRobustness": {
+    "originalSpaceEm": 0.7656,
+    "reversedSpaceEm": 0.4219,
+    "reversedAll11AvgEm": 0.3509,
+    "randomPerm3Trials": [
+      0.4844,
+      0.4375,
+      0.4531
+    ],
+    "randomPermAvgEm": 0.4583
+  },
+  "formKeyRobustness": {
+    "spacedFormKeysEm": 0.0,
+    "tightFormKeysEm": 0.0
+  },
+  "realGoldenV0": {
+    "available": true,
+    "path": "/app/applet/data/eval/real_golden_v0.jsonl",
+    "sampleCount": 48,
+    "fullEm": 0.1458,
+    "fourElementAccuracy": 0.125,
+    "perElementAccuracy": {
+      "recipient": 0.1667,
+      "phone": 0.6667,
+      "admin": 0.4167,
+      "detail": 0.6875
+    },
+    "avgLatencyMs": 85.0399,
+    "p99LatencyMs": 334.6003,
+    "sampleFailures": [
+      {
+        "id": "rg_001",
+        "category": "sep_zh_comma",
+        "text": "陈志明，13800138000，广东省深圳市南山区粤海街道高新南一道9号3栋502室",
+        "goldFour": {
+          "recipient": "陈志明",
+          "phone": "13800138000",
+          "admin": "广东省|深圳市|南山区",
+          "detail": "粤海街道高新南一道9号3栋502室"
+        },
+        "predFour": {
+          "recipient": "陈志明",
+          "phone": "13800138000-",
+          "admin": "广东省|深圳市|南山区",
+          "detail": "粤海街道高新南一道9号3栋502室"
+        },
+        "predSpans": [
+          [
+            "RECIPIENT",
+            "陈志明"
+          ],
+          [
+            "MOBILE",
+            "13800138000，"
+          ],
+          [
+            "ADMIN1",
+            "广东省"
+          ],
+          [
+            "ADMIN2",
+            "深圳市"
+          ],
+          [
+            "ADMIN3",
+            "南山区"
+          ],
+          [
+            "TOWN",
+            "粤海街道"
+          ],
+          [
+            "ROAD",
+            "高新南一道"
+          ],
+          [
+            "HOUSE_NO",
+            "9号"
+          ],
+          [
+            "UNIT",
+            "3栋502室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_002",
+        "category": "sep_en_comma",
+        "text": "林婉儿,13912345678,浙江省杭州市西湖区文新街道文三西路18号2单元801室",
+        "goldFour": {
+          "recipient": "林婉儿",
+          "phone": "13912345678",
+          "admin": "浙江省|杭州市|西湖区",
+          "detail": "文新街道文三西路18号2单元801室"
+        },
+        "predFour": {
+          "recipient": "",
+          "phone": "13912345678",
+          "admin": "林婉|杭州市|西湖区",
+          "detail": "文新街道文三西路18号2单元801室"
+        },
+        "predSpans": [
+          [
+            "ADMIN1",
+            "林婉"
+          ],
+          [
+            "MOBILE",
+            "13912345678"
+          ],
+          [
+            "ADMIN1",
+            "浙江省"
+          ],
+          [
+            "ADMIN2",
+            "杭州市"
+          ],
+          [
+            "ADMIN3",
+            "西湖区"
+          ],
+          [
+            "TOWN",
+            "文新街道"
+          ],
+          [
+            "ROAD",
+            "文三西路"
+          ],
+          [
+            "HOUSE_NO",
+            "18号"
+          ],
+          [
+            "UNIT",
+            "2单元801室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_003",
+        "category": "sep_semicolon",
+        "text": "王建国；18622334455；江苏省苏州市姑苏区平江街道观前街66号A座1201室",
+        "goldFour": {
+          "recipient": "王建国",
+          "phone": "18622334455",
+          "admin": "江苏省|苏州市|姑苏区",
+          "detail": "平江街道观前街66号A座1201室"
+        },
+        "predFour": {
+          "recipient": "",
+          "phone": "18622334455",
+          "admin": "江苏省|王建|苏州市姑苏区",
+          "detail": "平江街道观前街国;A座1201室"
+        },
+        "predSpans": [
+          [
+            "ADMIN2",
+            "王建"
+          ],
+          [
+            "HOUSE_NO",
+            "国；"
+          ],
+          [
+            "MOBILE",
+            "18622334455"
+          ],
+          [
+            "HOUSE_NO",
+            "；"
+          ],
+          [
+            "ADMIN1",
+            "江苏省"
+          ],
+          [
+            "ADMIN3",
+            "苏州市姑苏区"
+          ],
+          [
+            "TOWN",
+            "平江街道"
+          ],
+          [
+            "ROAD",
+            "观前街"
+          ],
+          [
+            "HOUSE_NO",
+            "66号"
+          ],
+          [
+            "UNIT",
+            "A座1201室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_004",
+        "category": "sep_pipe",
+        "text": "周明远|15899887766|四川省成都市武侯区玉林街道人民南路108号B栋4楼405室",
+        "goldFour": {
+          "recipient": "周明远",
+          "phone": "15899887766",
+          "admin": "四川省|成都市|武侯区",
+          "detail": "玉林街道人民南路108号B栋4楼405室"
+        },
+        "predFour": {
+          "recipient": "周明",
+          "phone": "15899887766",
+          "admin": "四川省|成都市|武侯区",
+          "detail": "玉林街道人民南路108号B栋4楼405室"
+        },
+        "predSpans": [
+          [
+            "RECIPIENT",
+            "周明"
+          ],
+          [
+            "MOBILE",
+            "15899887766"
+          ],
+          [
+            "ADMIN1",
+            "四川省"
+          ],
+          [
+            "ADMIN2",
+            "成都市"
+          ],
+          [
+            "ADMIN3",
+            "武侯区"
+          ],
+          [
+            "TOWN",
+            "玉林街道"
+          ],
+          [
+            "ROAD",
+            "人民南路"
+          ],
+          [
+            "HOUSE_NO",
+            "108号"
+          ],
+          [
+            "UNIT",
+            "B栋4楼405室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_005",
+        "category": "sep_dunhao",
+        "text": "赵晓梅、13766554433、湖北省武汉市洪山区关山街道光谷大道256号5栋1102室",
+        "goldFour": {
+          "recipient": "赵晓梅",
+          "phone": "13766554433",
+          "admin": "湖北省|武汉市|洪山区",
+          "detail": "关山街道光谷大道256号5栋1102室"
+        },
+        "predFour": {
+          "recipient": "",
+          "phone": "13766554433",
+          "admin": "湖北省|赵晓|武汉市",
+          "detail": "关山街道光谷大道256号5栋1102室"
+        },
+        "predSpans": [
+          [
+            "ADMIN2",
+            "赵晓"
+          ],
+          [
+            "MOBILE",
+            "13766554433"
+          ],
+          [
+            "ADMIN1",
+            "湖北省"
+          ],
+          [
+            "ADMIN3",
+            "武汉市"
+          ],
+          [
+            "ADMIN3",
+            "洪山区"
+          ],
+          [
+            "TOWN",
+            "关山街道"
+          ],
+          [
+            "ROAD",
+            "光谷大道"
+          ],
+          [
+            "HOUSE_NO",
+            "256号"
+          ],
+          [
+            "UNIT",
+            "5栋1102室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_006",
+        "category": "sep_slash",
+        "text": "吴思远/13611223344/广东省广州市天河区石牌街道天河路302号3栋502室",
+        "goldFour": {
+          "recipient": "吴思远",
+          "phone": "13611223344",
+          "admin": "广东省|广州市|天河区",
+          "detail": "石牌街道天河路302号3栋502室"
+        },
+        "predFour": {
+          "recipient": "",
+          "phone": "13611223344",
+          "admin": "吴思|广州市|远/",
+          "detail": "石牌街道天河路/3栋502室"
+        },
+        "predSpans": [
+          [
+            "ADMIN1",
+            "吴思"
+          ],
+          [
+            "ADMIN3",
+            "远/"
+          ],
+          [
+            "MOBILE",
+            "13611223344"
+          ],
+          [
+            "HOUSE_NO",
+            "/"
+          ],
+          [
+            "ADMIN1",
+            "广东省"
+          ],
+          [
+            "ADMIN2",
+            "广州市"
+          ],
+          [
+            "ADMIN3",
+            "天河区"
+          ],
+          [
+            "TOWN",
+            "石牌街道"
+          ],
+          [
+            "ROAD",
+            "天河路"
+          ],
+          [
+            "HOUSE_NO",
+            "302号"
+          ],
+          [
+            "UNIT",
+            "3栋502室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_007",
+        "category": "sep_spaced_hyphen",
+        "text": "郑海涛 - 18800112233 - 广东省深圳市福田区园岭街道红荔路88号A座902室",
+        "goldFour": {
+          "recipient": "郑海涛",
+          "phone": "18800112233",
+          "admin": "广东省|深圳市|福田区",
+          "detail": "园岭街道红荔路88号A座902室"
+        },
+        "predFour": {
+          "recipient": "郑海",
+          "phone": "涛-18800112233-",
+          "admin": "广东省|深圳市|福田区",
+          "detail": "园岭街道红荔路88号A座902室"
+        },
+        "predSpans": [
+          [
+            "RECIPIENT",
+            "郑海"
+          ],
+          [
+            "MOBILE",
+            "涛 - 18800112233 -"
+          ],
+          [
+            "ADMIN1",
+            "广东省"
+          ],
+          [
+            "ADMIN2",
+            "深圳市"
+          ],
+          [
+            "ADMIN3",
+            "福田区"
+          ],
+          [
+            "TOWN",
+            "园岭街道"
+          ],
+          [
+            "ROAD",
+            "红荔路"
+          ],
+          [
+            "HOUSE_NO",
+            "88号"
+          ],
+          [
+            "UNIT",
+            "A座902室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_008",
+        "category": "sep_newline",
+        "text": "孙佳琪\n15987654321\n福建省厦门市思明区鹭江街道仙岳路12号2单元601室",
+        "goldFour": {
+          "recipient": "孙佳琪",
+          "phone": "15987654321",
+          "admin": "福建省|厦门市|思明区",
+          "detail": "鹭江街道仙岳路12号2单元601室"
+        },
+        "predFour": {
+          "recipient": "",
+          "phone": "15987654321",
+          "admin": "福建省|孙佳|厦门市",
+          "detail": "鹭江街道仙岳路12号2单元601室"
+        },
+        "predSpans": [
+          [
+            "ADMIN2",
+            "孙佳"
+          ],
+          [
+            "MOBILE",
+            "15987654321"
+          ],
+          [
+            "ADMIN1",
+            "福建省"
+          ],
+          [
+            "ADMIN3",
+            "厦门市"
+          ],
+          [
+            "ADMIN3",
+            "思明区"
+          ],
+          [
+            "TOWN",
+            "鹭江街道"
+          ],
+          [
+            "ROAD",
+            "仙岳路"
+          ],
+          [
+            "HOUSE_NO",
+            "12号"
+          ],
+          [
+            "UNIT",
+            "2单元601室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_009",
+        "category": "sep_tab",
+        "text": "黄子轩\t17712349876\t江苏省南京市建邺区莫愁湖街道中山北路45号1栋302室",
+        "goldFour": {
+          "recipient": "黄子轩",
+          "phone": "17712349876",
+          "admin": "江苏省|南京市|建邺区",
+          "detail": "莫愁湖街道中山北路45号1栋302室"
+        },
+        "predFour": {
+          "recipient": "",
+          "phone": "17712349876",
+          "admin": "江苏省|黄子|南京市",
+          "detail": "莫愁湖街道中山北路45号1栋302室"
+        },
+        "predSpans": [
+          [
+            "ADMIN2",
+            "黄子"
+          ],
+          [
+            "MOBILE",
+            "17712349876"
+          ],
+          [
+            "ADMIN1",
+            "江苏省"
+          ],
+          [
+            "ADMIN3",
+            "南京市"
+          ],
+          [
+            "ADMIN3",
+            "建邺区"
+          ],
+          [
+            "TOWN",
+            "莫愁湖街道"
+          ],
+          [
+            "ROAD",
+            "中山北路"
+          ],
+          [
+            "HOUSE_NO",
+            "45号"
+          ],
+          [
+            "UNIT",
+            "1栋302室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_010",
+        "category": "sep_mixed_multi",
+        "text": "刘雨欣，13588776655 | 广东省深圳市南山区/粤海街道科技中二路22号B座1005室",
+        "goldFour": {
+          "recipient": "刘雨欣",
+          "phone": "13588776655",
+          "admin": "广东省|深圳市|南山区",
+          "detail": "粤海街道科技中二路22号B座1005室"
+        },
+        "predFour": {
+          "recipient": "刘雨",
+          "phone": "13588776655",
+          "admin": "广东省|深圳市|南山区",
+          "detail": "/粤海街道科技中二路欣,B座1005室"
+        },
+        "predSpans": [
+          [
+            "RECIPIENT",
+            "刘雨"
+          ],
+          [
+            "HOUSE_NO",
+            "欣，"
+          ],
+          [
+            "MOBILE",
+            "13588776655"
+          ],
+          [
+            "ADMIN1",
+            "广东省"
+          ],
+          [
+            "ADMIN2",
+            "深圳市"
+          ],
+          [
+            "ADMIN3",
+            "南山区"
+          ],
+          [
+            "TOWN",
+            "/粤海街道"
+          ],
+          [
+            "ROAD",
+            "科技中二路"
+          ],
+          [
+            "HOUSE_NO",
+            "22号"
+          ],
+          [
+            "UNIT",
+            "B座1005室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_011",
+        "category": "form_key_spaced",
+        "text": "收件人：李明华 联系电话：13811112222 所在地区：广东省深圳市南山区 详细地址：粤海街道高新南一道19号3栋502室",
+        "goldFour": {
+          "recipient": "李明华",
+          "phone": "13811112222",
+          "admin": "广东省|深圳市|南山区",
+          "detail": "粤海街道高新南一道19号3栋502室"
+        },
+        "predFour": {
+          "recipient": "李明",
+          "phone": "13811112222",
+          "admin": "广东省|深圳市|华 联系",
+          "detail": "粤海街道高新南一道19号3栋502室"
+        },
+        "predSpans": [
+          [
+            "RECIPIENT",
+            "李明"
+          ],
+          [
+            "ADMIN3",
+            "华 联系"
+          ],
+          [
+            "MOBILE",
+            "13811112222"
+          ],
+          [
+            "ADMIN3",
+            "在地区"
+          ],
+          [
+            "ADMIN1",
+            "广东省"
+          ],
+          [
+            "ADMIN2",
+            "深圳市"
+          ],
+          [
+            "ADMIN3",
+            "南山区"
+          ],
+          [
+            "TOWN",
+            "粤海街道"
+          ],
+          [
+            "ROAD",
+            "高新南一道"
+          ],
+          [
+            "HOUSE_NO",
+            "19号"
+          ],
+          [
+            "UNIT",
+            "3栋502室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_012",
+        "category": "form_key_tight_adhesion",
+        "text": "收件人：叶知秋联系电话：13922223333省市区：江苏省苏州市姑苏区收货地址：平江街道人民路88号2栋301室",
+        "goldFour": {
+          "recipient": "叶知秋",
+          "phone": "13922223333",
+          "admin": "江苏省|苏州市|姑苏区",
+          "detail": "平江街道人民路88号2栋301室"
+        },
+        "predFour": {
+          "recipient": "叶知",
+          "phone": "系",
+          "admin": "江苏省|苏州市|秋联",
+          "detail": "平江街道人民路88号2栋301室"
+        },
+        "predSpans": [
+          [
+            "RECIPIENT",
+            "叶知"
+          ],
+          [
+            "ADMIN3",
+            "秋联"
+          ],
+          [
+            "MOBILE",
+            "系"
+          ],
+          [
+            "MOBILE",
+            "13922223333"
+          ],
+          [
+            "ADMIN3",
+            "市区"
+          ],
+          [
+            "ADMIN1",
+            "江苏省"
+          ],
+          [
+            "ADMIN2",
+            "苏州市"
+          ],
+          [
+            "ADMIN3",
+            "姑苏区"
+          ],
+          [
+            "TOWN",
+            "平江街道"
+          ],
+          [
+            "ROAD",
+            "人民路"
+          ],
+          [
+            "HOUSE_NO",
+            "88号"
+          ],
+          [
+            "UNIT",
+            "2栋301室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_014",
+        "category": "form_key_newline_taobao",
+        "text": "收货人：徐文博\n手机号码：18566778899\n所在地区：四川省成都市武侯区\n详细地址：玉林街道天府大道128号6栋1502室",
+        "goldFour": {
+          "recipient": "徐文博",
+          "phone": "18566778899",
+          "admin": "四川省|成都市|武侯区",
+          "detail": "玉林街道天府大道128号6栋1502室"
+        },
+        "predFour": {
+          "recipient": "徐文",
+          "phone": "18566778899\n所",
+          "admin": "四川省|成都市|在地区",
+          "detail": "玉林街道天府大道机号6栋1502室"
+        },
+        "predSpans": [
+          [
+            "RECIPIENT",
+            "徐文"
+          ],
+          [
+            "HOUSE_NO",
+            "机号"
+          ],
+          [
+            "MOBILE",
+            "18566778899\n所"
+          ],
+          [
+            "ADMIN3",
+            "在地区"
+          ],
+          [
+            "ADMIN1",
+            "四川省"
+          ],
+          [
+            "ADMIN2",
+            "成都市"
+          ],
+          [
+            "ADMIN3",
+            "武侯区"
+          ],
+          [
+            "TOWN",
+            "玉林街道"
+          ],
+          [
+            "ROAD",
+            "天府大道"
+          ],
+          [
+            "HOUSE_NO",
+            "128号"
+          ],
+          [
+            "UNIT",
+            "6栋1502室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_015",
+        "category": "form_key_tight_no_lead_key",
+        "text": "许清扬联系电话：13855667788所在地区：广东省广州市天河区详细地址：石牌街道天河路99号1单元402室",
+        "goldFour": {
+          "recipient": "许清扬",
+          "phone": "13855667788",
+          "admin": "广东省|广州市|天河区",
+          "detail": "石牌街道天河路99号1单元402室"
+        },
+        "predFour": {
+          "recipient": "",
+          "phone": "扬",
+          "admin": "联系|广州市|在地区",
+          "detail": "石牌街道天河路99号1单元402室"
+        },
+        "predSpans": [
+          [
+            "MOBILE",
+            "扬"
+          ],
+          [
+            "ADMIN1",
+            "联系"
+          ],
+          [
+            "MOBILE",
+            "13855667788"
+          ],
+          [
+            "ADMIN3",
+            "在地区"
+          ],
+          [
+            "ADMIN1",
+            "广东省"
+          ],
+          [
+            "ADMIN2",
+            "广州市"
+          ],
+          [
+            "ADMIN3",
+            "天河区"
+          ],
+          [
+            "TOWN",
+            "石牌街道"
+          ],
+          [
+            "ROAD",
+            "天河路"
+          ],
+          [
+            "HOUSE_NO",
+            "99号"
+          ],
+          [
+            "UNIT",
+            "1单元402室"
+          ]
+        ]
+      },
+      {
+        "id": "rg_016",
+        "category": "order_addr_first_contact_last",
+        "text": "广东省深圳市南山区粤海街道高新南一道28号A座601室，周海峰，13911223344",
+        "goldFour": {
+          "recipient": "周海峰",
+          "phone": "13911223344",
+          "admin": "广东省|深圳市|南山区",
+          "detail": "粤海街道高新南一道28号A座601室"
+        },
+        "predFour": {
+          "recipient": "周海峰,",
+          "phone": "13911223344",
+          "admin": "广东省|深圳市|南山区",
+          "detail": "粤海街道高新南一道28号A座601室"
+        },
+        "predSpans": [
+          [
+            "ADMIN1",
+            "广东省"
+          ],
+          [
+            "ADMIN2",
+            "深圳市"
+          ],
+          [
+            "ADMIN3",
+            "南山区"
+          ],
+          [
+            "TOWN",
+            "粤海街道"
+          ],
+          [
+            "ROAD",
+            "高新南一道"
+          ],
+          [
+            "HOUSE_NO",
+            "28号"
+          ],
+          [
+            "UNIT",
+            "A座601室"
+          ],
+          [
+            "POSTCODE",
+            "，"
+          ],
+          [
+            "RECIPIENT",
+            "周海峰，"
+          ],
+          [
+            "MOBILE",
+            "13911223344"
+          ]
+        ]
+      }
+    ]
+  },
+  "latencyMs": {
+    "avg": 31.8859,
+    "p50": 24.0176,
+    "p95": 65.9267,
+    "p99": 166.3608
+  }
+}

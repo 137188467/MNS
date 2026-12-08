@@ -455,7 +455,11 @@ export class AddressMultiExpertEngine {
   public predict(
     text: string,
     strategy: AddressInferenceStrategy = 'top2_gating',
-    useViterbi = true
+    useViterbi = true,
+    constraints?: {
+      forceOMask?: readonly boolean[] | null;
+      hardBoundaryBefore?: readonly boolean[] | null;
+    }
   ): AddressJointPrediction {
     if (!this.calibration) {
       throw new Error('请先调用 calibrate() 或 loadCalibration() 再进行联合推理。');
@@ -493,7 +497,7 @@ export class AddressMultiExpertEngine {
     }
 
     const tags = useViterbi
-      ? viterbiDecodeBioes(fusedProbs)
+      ? viterbiDecodeBioes(fusedProbs, constraints)
       : fusedProbs.map((p) => {
           let bestC = 0;
           for (let c = 1; c < numClasses; c++) if (p[c] > p[bestC]) bestC = c;

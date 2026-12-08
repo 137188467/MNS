@@ -12,9 +12,11 @@ import {
   ScriptProfile,
   bioesToSpans,
   detectScriptProfile,
+  isCjkChar,
   spansToBioes,
   tokenizeAddress,
 } from './addressSchema';
+import { computeDecodeConstraints } from './addressTagger';
 
 const TRAILING_NOISE_PATTERNS: readonly RegExp[] = [
   /(?:（[^）]{2,40}）|\((?!\d{3}\))[^)]{2,40}\)|【[^】]{2,40}】|\[[^\]]{2,40}\])$/,
@@ -38,80 +40,132 @@ const LANDLINE_PATTERNS: readonly RegExp[] = [
   /(?<![0-9*])\+(?:1[\s-]?\d{3}[\s-]?(?:\d|\*){3}[\s-]?(?:\d|\*){4}|44[\s-]?20[\s-]?(?:\d|\*){4}[\s-]?(?:\d|\*){4}|61[\s-]?[2378][\s-]?(?:\d|\*){4}[\s-]?(?:\d|\*){4})(?:\s*(?:ext\.?|x)\s*\d{1,5})?(?![0-9*])/gi,
 ];
 
+const ZIP4_PATTERN = /(?<![0-9])\d{5}-\d{4}(?![0-9])/g;
+const STANDALONE_CN_POSTCODE_RE = /(?<![0-9*])[0-8]\d{5}(?![0-9*号號室栋棟楼樓弄米])/g;
+
+const FORM_KEY_SPECS: ReadonlyArray<readonly [string, string]> = [
+  ['收件人姓名', 'RECIPIENT'],
+  ['收货人姓名', 'RECIPIENT'],
+  ['收貨人姓名', 'RECIPIENT'],
+  ['客户姓名', 'RECIPIENT'],
+  ['买家姓名', 'RECIPIENT'],
+  ['收件人', 'RECIPIENT'],
+  ['收货人', 'RECIPIENT'],
+  ['收貨人', 'RECIPIENT'],
+  ['联系人', 'RECIPIENT'],
+  ['聯絡人', 'RECIPIENT'],
+  ['姓名', 'RECIPIENT'],
+  ['手机号码', 'PHONE'],
+  ['手機號碼', 'PHONE'],
+  ['联系电话', 'PHONE'],
+  ['聯繫電話', 'PHONE'],
+  ['聯絡電話', 'PHONE'],
+  ['电话号码', 'PHONE'],
+  ['電話號碼', 'PHONE'],
+  ['手机号', 'PHONE'],
+  ['手機號', 'PHONE'],
+  ['手机', 'PHONE'],
+  ['手機', 'PHONE'],
+  ['电话', 'PHONE'],
+  ['電話', 'PHONE'],
+  ['固话', 'PHONE'],
+  ['固話', 'PHONE'],
+  ['座机', 'PHONE'],
+  ['座機', 'PHONE'],
+  ['所在地区', 'REGION'],
+  ['所在地區', 'REGION'],
+  ['收货地区', 'REGION'],
+  ['收貨地區', 'REGION'],
+  ['省市区', 'REGION'],
+  ['省市區', 'REGION'],
+  ['地区', 'REGION'],
+  ['地區', 'REGION'],
+  ['详细地址', 'ADDRESS'],
+  ['詳細地址', 'ADDRESS'],
+  ['收货地址', 'ADDRESS'],
+  ['收貨地址', 'ADDRESS'],
+  ['收件地址', 'ADDRESS'],
+  ['收件位址', 'ADDRESS'],
+  ['寄送地址', 'ADDRESS'],
+  ['地址', 'ADDRESS'],
+  ['邮政编码', 'POSTCODE'],
+  ['郵政編碼', 'POSTCODE'],
+  ['邮编', 'POSTCODE'],
+  ['郵編', 'POSTCODE'],
+];
+
+const FORM_KEY_TO_TYPE = new Map<string, string>(FORM_KEY_SPECS);
+const FORM_KEY_ALT = FORM_KEY_SPECS.map(([k]) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+const FORM_KEY_RE = new RegExp(
+  `(?:[【\\[（(]\\s*(${FORM_KEY_ALT})\\s*[】\\]）)]\\s*[:：]?|(${FORM_KEY_ALT})\\s*[:：])`,
+  'g'
+);
+const INLINE_POI_NOISE_PATTERNS: readonly RegExp[] = [
+  /(?:（[^）]{2,40}）|\((?!\d{3}\))[^)]{2,40}\)|【[^】]{2,40}】|\[[^\]]{2,40}\])/g,
+  /(?:备注|備註)\s*[:：]\S{1,40}/g,
+];
+const REMARK_COLON_PREFIXES = new Set(['备注', '備註', '留言', '说明', '說明', '提示']);
+const GLUED_BEFORE_RECIP_BOUNDARY = new Set(
+  '室号號楼樓层層座栋棟幢户戶区區市省县縣街道路苑园園邨厦廈场場'.split('')
+);
+
+const EN_DOT_ABBR_WORDS = new Set([
+  'st', 'ave', 'rd', 'blvd', 'dr', 'ln', 'apt', 'ste', 'fl', 'no', 'ext',
+  'mr', 'ms', 'mrs', 'mt', 'ft', 'n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw',
+]);
+const HARD_SEP_CHARS = new Set(
+  '；;、|~—–_“”"\'\u200b\u200c\u200d\ufeff'.split('')
+);
+const TRIM_SEP_CHARS = new Set(
+  ' \t\r\n,，;；|、/~—–_【】[]()（）“”"\':：'.split('')
+);
+
 const RECIPIENT_GEO_SUFFIXES: readonly string[] = [
   '省', '市', '区', '區', '县', '縣', '街道', '镇', '鎮', '路', '街', '道', '号', '號', '室', '楼', '樓', '栋', '棟', '座', '开发区', '工业园', '高新区',
 ];
-const LABEL_PREFIX_RE = /^(?:收件人|联系人|聯絡人|姓名|手机|手機|电话|電話|固话|固話|地址|Tel|Phone|Mobile|Attn|c\/o)\s*[:：]?\s*/i;
+const RECIPIENT_FORBIDDEN_ENDINGS: readonly string[] = [
+  '省', '市', '区', '區', '县', '縣', '旗', '盟', '州', '街道', '镇', '鎮', '乡', '鄉', '村',
+  '社区', '社區', '路', '街', '道', '巷', '弄', '段', '号', '號', '室', '楼', '樓', '栋', '棟', '幢',
+  '座', '层', '層', '户', '戶', '房', '园', '園', '苑', '邨', '城', '厦', '廈', '场', '場', '馆', '館',
+  '院', '校', '港', '湾', '灣', '岛', '島', '山', '湖', '河', '桥', '橋', '站', '口', '部', '厂', '廠', '库', '庫',
+];
+const RECIPIENT_FORBIDDEN_SUBSTRS: readonly string[] = [
+  '开发', '開發', '高新', '科技', '工业', '工業', '产业', '產業', '物流', '小区', '小區',
+  '大厦', '大廈', '广场', '廣場', '中心', '公寓', '花园', '花園', '丰巢', '豐巢', '快递', '快遞',
+  '备注', '備註', '工作', '地铁', '地鐵', '收货', '收貨', '详细', '詳細', '所在', '联系', '聯繫',
+  '电话', '電話', '手机', '手機', '邮编', '郵編', '地址', '地区', '地區',
+];
+const RECIPIENT_TITLE_ENDINGS: readonly string[] = [
+  '转交', '轉交', '先生', '女士', '小姐', '老师', '老師', '收',
+];
+const LABEL_PREFIX_RE =
+  /^(?:收件人|收货人|收貨人|联系人|聯絡人|姓名|手机号码|手機號碼|手机号|手機號|手机|手機|联系电话|聯繫電話|电话|電話|固话|固話|所在地区|省市区|详细地址|收货地址|地址|邮编|郵編|Tel|Phone|Mobile|Attn|c\/o)\s*[:：]?\s*/i;
 
 const EN_UNIT_WORDS = new Set([
-  'apt',
-  'apt.',
-  'suite',
-  'ste',
-  'ste.',
-  'unit',
-  'flat',
-  'fl',
-  'fl.',
-  'rm',
-  'bldg',
-  'block',
-  'tower',
+  'apt', 'apt.', 'suite', 'ste', 'ste.', 'unit', 'flat', 'fl', 'fl.', 'rm', 'bldg', 'block', 'tower',
 ]);
 
 const EN_ROAD_SUFFIXES = new Set([
-  'st',
-  'st.',
-  'street',
-  'ave',
-  'ave.',
-  'avenue',
-  'rd',
-  'rd.',
-  'road',
-  'blvd',
-  'blvd.',
-  'boulevard',
-  'dr',
-  'dr.',
-  'drive',
-  'ln',
-  'ln.',
-  'lane',
-  'pkwy',
-  'parkway',
-  'pl',
-  'way',
+  'st', 'st.', 'street', 'ave', 'ave.', 'avenue', 'rd', 'rd.', 'road', 'blvd', 'blvd.', 'boulevard',
+  'dr', 'dr.', 'drive', 'ln', 'ln.', 'lane', 'pkwy', 'parkway', 'pl', 'way',
 ]);
 
 const EN_UPPER_KEEP = new Set([
-  'ny',
-  'ca',
-  'wa',
-  'tx',
-  'ma',
-  'il',
-  'fl',
-  'co',
-  'on',
-  'bc',
-  'qc',
-  'nsw',
-  'vic',
-  'qld',
-  'usa',
-  'us',
-  'uk',
-  'au',
-  'hk',
-  'tw',
-  'cn',
+  'ny', 'ca', 'wa', 'tx', 'ma', 'il', 'fl', 'co', 'on', 'bc', 'qc', 'nsw', 'vic', 'qld',
+  'usa', 'us', 'uk', 'au', 'hk', 'tw', 'cn',
+]);
+
+const CJK_MUNICIPALITIES = new Set([
+  '北京市', '上海市', '天津市', '重庆市', '北京', '上海', '天津', '重庆',
+  '臺北市', '台北市', '新北市', '臺中市', '台中市', '臺南市', '台南市', '高雄市',
 ]);
 
 const CJK_ZONE_SUFFIXES: readonly string[] = [
   '经济技术开发区',
   '高新技术开发区',
   '高新产业开发区',
+  '高科技园区',
+  '高科技園區',
   '经济开发区',
   '工業園區',
   '產業園區',
@@ -119,6 +173,8 @@ const CJK_ZONE_SUFFIXES: readonly string[] = [
   '工业园区',
   '产业园区',
   '科技园区',
+  '高科技园',
+  '高科技園',
   '開發區',
   '高新區',
   '經開區',
@@ -136,59 +192,60 @@ const CJK_ZONE_SUFFIXES: readonly string[] = [
   '科技園',
   '創業園',
   '物流園',
+  '軟件園',
+  '創意園',
   '工业园',
   '产业园',
   '科技园',
   '创业园',
   '物流园',
+  '软件园',
+  '创意园',
+  '产业基地',
+  '產業基地',
+  '科技城',
   '商贸城',
 ];
 const CJK_ZONE_BARE_SET = new Set(CJK_ZONE_SUFFIXES);
 const CJK_ROAD_SUFFIXES: readonly string[] = [
-  '大道',
-  '大街',
-  '公路',
-  '胡同',
-  '路',
-  '街',
-  '道',
-  '巷',
-  '弄',
-  '段',
+  '大道', '大街', '公路', '胡同', '路', '街', '道', '巷', '弄', '段',
 ];
 const CJK_NON_ZONE_PREFIX_ENDINGS: readonly string[] = [
-  '省',
-  '市',
-  '区',
-  '區',
-  '县',
-  '縣',
-  '镇',
-  '鎮',
-  '乡',
-  '鄉',
-  '道',
-  '路',
-  '街',
-  '巷',
-  '弄',
-  '号',
-  '號',
-  '室',
-  '楼',
-  '樓',
-  '栋',
-  '棟',
-  '座',
-  '村',
+  '省', '市', '区', '區', '县', '縣', '镇', '鎮', '乡', '鄉',
+  '道', '路', '街', '巷', '弄', '号', '號', '室', '楼', '樓', '栋', '棟', '座', '村',
 ];
 const CJK_COUNTY_SUFFIXES: readonly string[] = ['市', '县', '縣', '区', '區', '旗'];
+const CJK_DETAIL_MARKERS: readonly string[] = [
+  '街道', '镇', '鎮', '乡', '鄉', '大道', '大街', '公路', '胡同', '路', '街', '道', '巷', '弄',
+  '号', '號', '室', '栋', '棟', '幢', '单元', '單元', '楼', '樓', '层', '層', '座', '邨', '苑',
+  '开发区', '開發區', '高新区', '高新區', '园区', '園區', '工业园', '工業園', '科技园', '科技園',
+  '小区', '小區', '大厦', '大廈', '广场', '廣場',
+];
+const CJK_ADMIN_PREFIX_RE =
+  /^(?:中国|中國|香港特別行政區|香港|澳門特別行政區|澳门|澳門|台灣|臺灣|台湾|北京市|上海市|天津市|重庆市|重慶市|[\u4e00-\u9fff]{2,5}(?:省|自治区|自治區|特别行政区|特別行政區|市|区|區|县|縣|旗))/;
 
 function endsWithAny(text: string, suffixes: readonly string[]): boolean {
   for (const suf of suffixes) {
     if (text.endsWith(suf)) return true;
   }
   return false;
+}
+
+function isDigitChar(ch: string): boolean {
+  return ch.length === 1 && ch >= '0' && ch <= '9';
+}
+
+function isAlphaChar(ch: string): boolean {
+  return ch.length === 1 && ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'));
+}
+
+function isEmojiOrPictographUnit(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 0xd800 && code <= 0xdfff) ||
+    (code >= 0x2600 && code <= 0x27bf) ||
+    (code >= 0xfe00 && code <= 0xfe0f)
+  );
 }
 
 export interface AddressReasoningStep {
@@ -225,6 +282,15 @@ export interface AddressCotResult {
   bilingualRoadAlt: string | null;
   hierarchyVerification: HierarchyVerificationResult;
   trace: AddressReasoningTrace;
+}
+
+interface AnchorPlan {
+  active: boolean;
+  neuralText: string;
+  indexMap: number[];
+  neuralBoundaryAfter: boolean[];
+  anchorSpans: AddressSpan[];
+  reordered: boolean;
 }
 
 function toHalfwidth1to1(text: string): string {
@@ -324,6 +390,143 @@ function extractTrailingNoiseSpan(text: string): [string, [number, number] | nul
   return [text.slice(0, coreEnd), [foundStart, text.trimEnd().length]];
 }
 
+export function maskFormKeys1to1(
+  text: string
+): [string, Array<[string, number, number]>, boolean[]] {
+  const n = text.length;
+  const chars = text.split('');
+  const boundaryAfter = new Array<boolean>(n).fill(false);
+  const hints: Array<[string, number, number]> = [];
+
+  FORM_KEY_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = FORM_KEY_RE.exec(text)) !== null) {
+    const st = m.index;
+    const ed = st + m[0].length;
+    const keyWord = m[1] || m[2];
+    const keyType = FORM_KEY_TO_TYPE.get(keyWord) ?? 'OTHER';
+    for (let idx = st; idx < ed; idx++) chars[idx] = ' ';
+    hints.push([keyType, st, ed]);
+    if (st > 0) boundaryAfter[st - 1] = true;
+    if (ed - 1 >= 0) boundaryAfter[ed - 1] = true;
+  }
+  return [chars.join(''), hints, boundaryAfter];
+}
+
+function findPhoneMatches(text: string): Array<[AddressSlot, number, number]> {
+  const matched: Array<[AddressSlot, number, number]> = [];
+  const occupied: Array<[number, number]> = [];
+  const isFree = (st: number, ed: number): boolean =>
+    occupied.every(([os, oe]) => ed <= os || st >= oe);
+
+  const groups: Array<[AddressSlot, readonly RegExp[]]> = [
+    ['MOBILE', MOBILE_PATTERNS],
+    ['LANDLINE', LANDLINE_PATTERNS],
+  ];
+  for (const [slotKind, patGroup] of groups) {
+    for (const pat of patGroup) {
+      pat.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = pat.exec(text)) !== null) {
+        const st = m.index;
+        const ed = st + m[0].length;
+        if (isFree(st, ed)) {
+          matched.push([slotKind, st, ed]);
+          occupied.push([st, ed]);
+        }
+      }
+    }
+  }
+  matched.sort((a, b) => (a[1] !== b[1] ? a[1] - b[1] : a[2] - b[2]));
+  return matched;
+}
+
+export function normalizeSeparators1to1(
+  text: string,
+  options?: {
+    baseBoundaryAfter?: readonly boolean[] | null;
+    isEnglish?: boolean;
+  }
+): [string, boolean[]] {
+  const n = text.length;
+  const isEnglish = options?.isEnglish ?? false;
+  const boundaryAfter =
+    options?.baseBoundaryAfter && options.baseBoundaryAfter.length === n
+      ? [...options.baseBoundaryAfter]
+      : new Array<boolean>(n).fill(false);
+  if (n === 0) return [text, boundaryAfter];
+
+  const protectedMask = new Array<boolean>(n).fill(false);
+  for (const [, st, ed] of findPhoneMatches(text)) {
+    for (let k = st; k < ed; k++) protectedMask[k] = true;
+  }
+  ZIP4_PATTERN.lastIndex = 0;
+  let zm: RegExpExecArray | null;
+  while ((zm = ZIP4_PATTERN.exec(text)) !== null) {
+    for (let k = zm.index; k < zm.index + zm[0].length; k++) protectedMask[k] = true;
+  }
+
+  const chars = text.split('');
+  for (let i = 0; i < n; i++) {
+    const ch = chars[i];
+    if (ch === '\n' || ch === '\r' || ch === '\t') {
+      boundaryAfter[i] = true;
+      continue;
+    }
+    if (protectedMask[i]) continue;
+
+    const prevCh = i > 0 ? text[i - 1] : '';
+    const nextCh = i + 1 < n ? text[i + 1] : '';
+    const prevDm = isDigitChar(prevCh) || prevCh === '*';
+    const nextDm = isDigitChar(nextCh) || nextCh === '*';
+
+    if (ch === '-') {
+      if (prevDm && nextDm) continue;
+      chars[i] = ' ';
+      boundaryAfter[i] = true;
+    } else if (ch === '#') {
+      if (prevDm && nextDm) continue;
+      chars[i] = ' ';
+      boundaryAfter[i] = true;
+    } else if (ch === ',' || ch === '，') {
+      if (isEnglish && ch === ',') {
+        boundaryAfter[i] = true;
+        continue;
+      }
+      chars[i] = ' ';
+      boundaryAfter[i] = true;
+    } else if (ch === '.') {
+      let keepDot = false;
+      if (isDigitChar(prevCh) && isDigitChar(nextCh)) {
+        keepDot = true;
+      } else if (isAlphaChar(prevCh)) {
+        let j = i - 1;
+        while (j >= 0 && isAlphaChar(text[j])) j -= 1;
+        const word = text.slice(j + 1, i).toLowerCase();
+        if (EN_DOT_ABBR_WORDS.has(word)) keepDot = true;
+      }
+      if (!keepDot) {
+        chars[i] = ' ';
+        boundaryAfter[i] = true;
+      }
+    } else if (ch === '/') {
+      if (isDigitChar(prevCh) && isDigitChar(nextCh)) continue;
+      chars[i] = ' ';
+      boundaryAfter[i] = true;
+    } else if (ch === ':' || ch === '：') {
+      if (isEnglish && ch === ':') continue;
+      if (i >= 2 && REMARK_COLON_PREFIXES.has(text.slice(i - 2, i))) continue;
+      chars[i] = ' ';
+      boundaryAfter[i] = true;
+    } else if (HARD_SEP_CHARS.has(ch) || isEmojiOrPictographUnit(ch)) {
+      chars[i] = ' ';
+      boundaryAfter[i] = true;
+    }
+  }
+
+  return [chars.join(''), boundaryAfter];
+}
+
 export class AddressCotExecutor {
   public readonly engine: AddressMultiExpertEngine;
   public readonly gazetteer: AddressGazetteer;
@@ -333,8 +536,12 @@ export class AddressCotExecutor {
   public readonly enableStep3Repair: boolean;
   public readonly enableStep3Backtrack: boolean;
 
+  private readonly knownCountries = new Set<string>();
+  private readonly knownAdmin1 = new Set<string>();
   private readonly knownAdmin2 = new Set<string>();
   private readonly knownAdmin3 = new Set<string>();
+  private readonly knownTowns = new Set<string>();
+  private readonly sortedKnownAdminPrefixes: string[] = [];
   private readonly enAdmin1Set = new Set<string>();
   private readonly enAdmin2Set = new Set<string>();
   private readonly enCountrySet = new Set<string>();
@@ -361,14 +568,35 @@ export class AddressCotExecutor {
   private buildGazetteerSets(): void {
     const raw = this.gazetteer.raw;
     for (const r of raw.zh_hans.regions) {
+      this.knownCountries.add(r.country);
+      this.knownAdmin1.add(r.admin1);
+      this.knownAdmin1.add(r.admin1_short);
       this.knownAdmin2.add(r.admin2);
       this.knownAdmin2.add(r.admin2_short);
-      for (const d of r.districts) this.knownAdmin3.add(d.admin3);
+      for (const d of r.districts) {
+        this.knownAdmin3.add(d.admin3);
+        for (const tw of d.towns ?? []) this.knownTowns.add(tw);
+      }
     }
     for (const r of raw.zh_hant.regions) {
+      this.knownCountries.add(r.country);
+      this.knownAdmin1.add(r.admin1);
       this.knownAdmin2.add(r.admin2);
-      for (const d of r.districts) this.knownAdmin3.add(d.admin3);
+      for (const d of r.districts) {
+        this.knownAdmin3.add(d.admin3);
+        for (const tw of d.towns ?? []) this.knownTowns.add(tw);
+      }
     }
+    const prefixSet = new Set<string>([
+      ...this.knownAdmin1,
+      ...this.knownAdmin2,
+      ...this.knownAdmin3,
+    ]);
+    this.sortedKnownAdminPrefixes.push(
+      ...Array.from(prefixSet)
+        .filter((p) => p.length >= 2)
+        .sort((a, b) => b.length - a.length)
+    );
     for (const r of raw.en.regions) {
       this.enCountrySet.add(r.country.toLowerCase());
       this.enCountrySet.add(r.country_alt.toLowerCase());
@@ -382,13 +610,360 @@ export class AddressCotExecutor {
     }
   }
 
+  private hasCjkAdminPrefix(seg: string): boolean {
+    if (
+      this.knownCountries.has(seg) ||
+      this.knownAdmin1.has(seg) ||
+      this.knownAdmin2.has(seg) ||
+      this.knownAdmin3.has(seg)
+    ) {
+      return true;
+    }
+    if (CJK_ADMIN_PREFIX_RE.test(seg)) return true;
+    for (const prefix of this.sortedKnownAdminPrefixes) {
+      if (seg.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  private hasCjkDetailMarker(seg: string): boolean {
+    for (const m of CJK_DETAIL_MARKERS) {
+      if (seg.includes(m)) return true;
+    }
+    return false;
+  }
+
+  private isCjkRecipientSegment(seg: string, hint: string | null): boolean {
+    if (!seg) return false;
+    const base = seg.length >= 3 && seg.endsWith('收') ? seg.slice(0, -1) : seg;
+    if (endsWithAny(base, RECIPIENT_FORBIDDEN_ENDINGS)) return false;
+    if (
+      this.knownCountries.has(base) ||
+      this.knownAdmin1.has(base) ||
+      this.knownAdmin2.has(base) ||
+      this.knownAdmin3.has(base) ||
+      this.knownTowns.has(base)
+    ) {
+      return false;
+    }
+    if (hint === 'RECIPIENT') return true;
+    if (hint !== null) return false;
+    if (this.hasCjkDetailMarker(base)) return false;
+    for (const sub of RECIPIENT_FORBIDDEN_SUBSTRS) {
+      if (base.includes(sub)) return false;
+    }
+    for (let i = 0; i < base.length; i++) {
+      if (!isCjkChar(base[i]) && base[i] !== '*') return false;
+    }
+    if (base.length >= 2 && base.length <= 4) return true;
+    if (base.length === 5 && endsWithAny(base, RECIPIENT_TITLE_ENDINGS)) return true;
+    return false;
+  }
+
+  private regionAdminRank(seg: string): number {
+    if (
+      this.knownCountries.has(seg) ||
+      seg === '中国' ||
+      seg === '中國' ||
+      seg === '香港' ||
+      seg === '澳门' ||
+      seg === '澳門' ||
+      seg === '台湾' ||
+      seg === '臺灣' ||
+      seg === '台灣'
+    ) {
+      return 0;
+    }
+    if (
+      endsWithAny(seg, ['省', '自治区', '自治區', '特别行政区', '特別行政區']) ||
+      this.knownAdmin1.has(seg)
+    ) {
+      return 1;
+    }
+    if (CJK_MUNICIPALITIES.has(seg) || this.knownAdmin2.has(seg) || seg.endsWith('市')) {
+      return 2;
+    }
+    return 3;
+  }
+
+  private buildAnchorFirstPlan(
+    rawText: string,
+    coreText: string,
+    boundaryAfter: readonly boolean[],
+    formKeyHints: ReadonlyArray<readonly [string, number, number]>,
+    profile: ScriptProfile
+  ): AnchorPlan {
+    const n = coreText.length;
+    if ((profile.dominant !== 'zh_hans' && profile.dominant !== 'zh_hant') || n === 0) {
+      return {
+        active: false,
+        neuralText: coreText,
+        indexMap: Array.from({ length: n }, (_, k) => k),
+        neuralBoundaryAfter: [...boundaryAfter],
+        anchorSpans: [],
+        reordered: false,
+      };
+    }
+
+    const workChars = coreText.split('');
+    const workBounds = [...boundaryAfter];
+    const anchorSpans: AddressSpan[] = [];
+
+    const phoneMatches = findPhoneMatches(coreText);
+    const occupied: Array<[number, number]> = [];
+    for (const [slotKind, st, ed] of phoneMatches) {
+      anchorSpans.push({ slot: slotKind, start: st, end: ed, text: rawText.slice(st, ed) });
+      occupied.push([st, ed]);
+      for (let k = st; k < ed; k++) workChars[k] = ' ';
+      if (st > 0) workBounds[st - 1] = true;
+      if (ed - 1 >= 0) workBounds[ed - 1] = true;
+
+      if (st >= 2 && !/\s/.test(workChars[st - 1])) {
+        for (const candLen of [5, 4, 3, 2]) {
+          const cSt = st - candLen;
+          if (cSt < 0) continue;
+          if (occupied.some(([os, oe]) => !(st <= os || cSt >= oe))) continue;
+          if (
+            cSt > 0 &&
+            !/\s/.test(workChars[cSt - 1]) &&
+            !GLUED_BEFORE_RECIP_BOUNDARY.has(workChars[cSt - 1])
+          ) {
+            continue;
+          }
+          const candTxt = workChars.slice(cSt, st).join('');
+          if (this.isCjkRecipientSegment(candTxt, null)) {
+            const recEnd = candTxt.length >= 3 && candTxt.endsWith('收') ? st - 1 : st;
+            anchorSpans.push({
+              slot: 'RECIPIENT',
+              start: cSt,
+              end: recEnd,
+              text: rawText.slice(cSt, recEnd),
+            });
+            occupied.push([cSt, st]);
+            for (let k = cSt; k < st; k++) workChars[k] = ' ';
+            if (cSt > 0) workBounds[cSt - 1] = true;
+            break;
+          }
+        }
+      }
+    }
+
+    const workStrForNoise = workChars.join('');
+    for (const pat of INLINE_POI_NOISE_PATTERNS) {
+      pat.lastIndex = 0;
+      let nm: RegExpExecArray | null;
+      while ((nm = pat.exec(workStrForNoise)) !== null) {
+        const st = nm.index;
+        const ed = st + nm[0].length;
+        if (occupied.some(([os, oe]) => !(ed <= os || st >= oe))) continue;
+        const inner = workStrForNoise.slice(st, ed);
+        if (this.hasCjkAdminPrefix(inner.length > 2 ? inner.slice(1, -1) : inner)) continue;
+        anchorSpans.push({ slot: 'POI_NOISE', start: st, end: ed, text: rawText.slice(st, ed) });
+        occupied.push([st, ed]);
+        for (let k = st; k < ed; k++) workChars[k] = ' ';
+        if (st > 0) workBounds[st - 1] = true;
+        if (ed - 1 >= 0) workBounds[ed - 1] = true;
+      }
+    }
+
+    const hintBefore = (st: number): string | null => {
+      let bestHint: string | null = null;
+      let bestEnd = -1;
+      for (const [hType, , hEd] of formKeyHints) {
+        if (hEd <= st && coreText.slice(hEd, st).trim() === '') {
+          if (hEd >= bestEnd) {
+            bestEnd = hEd;
+            bestHint = hType;
+          }
+        }
+      }
+      return bestHint;
+    };
+
+    if (profile.dominant === 'zh_hans') {
+      const workStrForPc = workChars.join('');
+      STANDALONE_CN_POSTCODE_RE.lastIndex = 0;
+      let pm: RegExpExecArray | null;
+      while ((pm = STANDALONE_CN_POSTCODE_RE.exec(workStrForPc)) !== null) {
+        const st = pm.index;
+        const ed = st + pm[0].length;
+        if (occupied.some(([os, oe]) => !(ed <= os || st >= oe))) continue;
+        const leftOk = st === 0 || /\s/.test(workStrForPc[st - 1]);
+        const rightOk = ed === n || /\s/.test(workStrForPc[ed]);
+        const hint = hintBefore(st);
+        if ((leftOk && rightOk) || hint === 'POSTCODE') {
+          anchorSpans.push({ slot: 'POSTCODE', start: st, end: ed, text: rawText.slice(st, ed) });
+          occupied.push([st, ed]);
+          for (let k = st; k < ed; k++) workChars[k] = ' ';
+          if (st > 0) workBounds[st - 1] = true;
+          if (ed - 1 >= 0) workBounds[ed - 1] = true;
+        }
+      }
+    }
+
+    const workText = workChars.join('');
+    const rawSegments: Array<[number, number, string, string | null]> = [];
+    let i = 0;
+    while (i < n) {
+      while (i < n && /\s/.test(workText[i])) i += 1;
+      if (i >= n) break;
+      const st = i;
+      while (i < n && !/\s/.test(workText[i])) i += 1;
+      const ed = i;
+      rawSegments.push([st, ed, workText.slice(st, ed), hintBefore(st)]);
+    }
+
+    if (rawSegments.length === 0) {
+      return {
+        active: true,
+        neuralText: '',
+        indexMap: [],
+        neuralBoundaryAfter: [],
+        anchorSpans,
+        reordered: false,
+      };
+    }
+
+    const classified: Array<[string, number, number, string]> = [];
+    for (const [st, ed, seg, hint] of rawSegments) {
+      const hasAdmin = this.hasCjkAdminPrefix(seg);
+      const hasDetail = this.hasCjkDetailMarker(seg);
+      let cls: string;
+      if (hint === 'RECIPIENT' && !endsWithAny(seg, RECIPIENT_FORBIDDEN_ENDINGS)) {
+        cls = 'RECIPIENT';
+      } else if (hint === 'REGION') {
+        cls = 'REGION';
+      } else if (hint === 'ADDRESS') {
+        cls = hasAdmin && hasDetail ? 'FULL_ADDR' : 'DETAIL';
+      } else if (this.isCjkRecipientSegment(seg, hint)) {
+        cls = 'RECIPIENT';
+      } else if (hasAdmin && hasDetail) {
+        cls = 'FULL_ADDR';
+      } else if (hasAdmin) {
+        cls = 'REGION';
+      } else if (hasDetail) {
+        cls = 'DETAIL';
+      } else {
+        cls = 'OTHER';
+      }
+      classified.push([cls, st, ed, seg]);
+    }
+
+    const hasAddrSeg = classified.some(
+      ([c]) => c === 'REGION' || c === 'FULL_ADDR' || c === 'DETAIL'
+    );
+    const addrSegs: Array<[string, number, number, string]> = [];
+    for (const item of classified) {
+      const [cls, st, ed, seg] = item;
+      if (cls === 'RECIPIENT' && hasAddrSeg) {
+        const recEnd = seg.length >= 3 && seg.endsWith('收') ? ed - 1 : ed;
+        anchorSpans.push({ slot: 'RECIPIENT', start: st, end: recEnd, text: rawText.slice(st, recEnd) });
+      } else {
+        addrSegs.push(item);
+      }
+    }
+
+    if (addrSegs.length === 0) {
+      return {
+        active: true,
+        neuralText: '',
+        indexMap: [],
+        neuralBoundaryAfter: [],
+        anchorSpans,
+        reordered: false,
+      };
+    }
+
+    let regionSegs = addrSegs.filter(([c]) => c === 'REGION');
+    if (regionSegs.length >= 2) {
+      const ranks = regionSegs.map((s) => this.regionAdminRank(s[3]));
+      const sortedRanks = [...ranks].sort((a, b) => a - b);
+      if (ranks.some((r, idx) => r !== sortedRanks[idx])) {
+        regionSegs = [...regionSegs].sort(
+          (a, b) => this.regionAdminRank(a[3]) - this.regionAdminRank(b[3])
+        );
+      }
+    }
+    const fullSegs = addrSegs.filter(([c]) => c === 'FULL_ADDR');
+    const detailSegs = addrSegs.filter(([c]) => c === 'DETAIL');
+    const otherSegs = addrSegs.filter(([c]) => c === 'OTHER');
+    const canonicalSegs = [...regionSegs, ...fullSegs, ...detailSegs, ...otherSegs];
+
+    const reordered = canonicalSegs.some((s, idx) => s[1] !== addrSegs[idx][1]);
+
+    const neuralChars: string[] = [];
+    const indexMap: number[] = [];
+    const neuralBounds: boolean[] = [];
+
+    for (let segIdx = 0; segIdx < canonicalSegs.length; segIdx++) {
+      const [, st, ed] = canonicalSegs[segIdx];
+      for (let k = st; k < ed; k++) {
+        neuralChars.push(workText[k]);
+        indexMap.push(k);
+        neuralBounds.push(workBounds[k]);
+      }
+      if (segIdx + 1 < canonicalSegs.length && neuralBounds.length > 0) {
+        neuralBounds[neuralBounds.length - 1] = true;
+      }
+    }
+
+    return {
+      active: true,
+      neuralText: neuralChars.join(''),
+      indexMap,
+      neuralBoundaryAfter: neuralBounds,
+      anchorSpans,
+      reordered,
+    };
+  }
+
+  private mapNeuralSpansToRaw(
+    rawText: string,
+    neuralSpans: readonly AddressSpan[],
+    indexMap: readonly number[]
+  ): AddressSpan[] {
+    const mapped: AddressSpan[] = [];
+    const mapLen = indexMap.length;
+    for (const sp of neuralSpans) {
+      if (sp.start < 0 || sp.end > mapLen || sp.start >= sp.end) continue;
+      let runStartRaw = indexMap[sp.start];
+      let prevRaw = runStartRaw;
+      for (let j = sp.start + 1; j < sp.end; j++) {
+        const curRaw = indexMap[j];
+        if (curRaw !== prevRaw + 1) {
+          if (runStartRaw >= 0) {
+            mapped.push({
+              slot: sp.slot,
+              start: runStartRaw,
+              end: prevRaw + 1,
+              text: rawText.slice(runStartRaw, prevRaw + 1),
+            });
+          }
+          runStartRaw = curRaw;
+        }
+        prevRaw = curRaw;
+      }
+      if (runStartRaw >= 0) {
+        mapped.push({
+          slot: sp.slot,
+          start: runStartRaw,
+          end: prevRaw + 1,
+          text: rawText.slice(runStartRaw, prevRaw + 1),
+        });
+      }
+    }
+    return mapped;
+  }
+
   private runDraftOnCore(
     rawText: string,
     normText: string,
     coreText: string,
     noiseSpan: [number, number] | null,
     strategy: AddressInferenceStrategy,
-    forcedExpertId: string | null = null
+    forcedExpertId: string | null = null,
+    boundaryAfter: readonly boolean[] | null = null,
+    anchorPlan: AnchorPlan | null = null
   ): {
     tokens: AddressToken[];
     tags: string[];
@@ -398,6 +973,60 @@ export class AddressCotExecutor {
     calls: number;
   } {
     const allTokens = tokenizeAddress(rawText);
+
+    if (anchorPlan !== null && anchorPlan.active) {
+      const neuralText = anchorPlan.neuralText;
+      let mappedSpans: AddressSpan[];
+      let coreConf: number;
+      let selExperts: string[];
+      let calls: number;
+
+      if (neuralText.length > 0) {
+        const neuralTokens = tokenizeAddress(neuralText);
+        const constraints = computeDecodeConstraints(neuralTokens, anchorPlan.neuralBoundaryAfter);
+        if (forcedExpertId !== null) {
+          const exp = this.engine.experts.get(forcedExpertId)!;
+          const res = exp.parse(neuralText, true, constraints);
+          mappedSpans = this.mapNeuralSpansToRaw(rawText, res.spans, anchorPlan.indexMap);
+          coreConf = res.avgConfidence;
+          selExperts = [forcedExpertId];
+          calls = 1;
+        } else {
+          const res = this.engine.predict(neuralText, strategy, true, constraints);
+          mappedSpans = this.mapNeuralSpansToRaw(rawText, res.spans, anchorPlan.indexMap);
+          coreConf = res.avgConfidence;
+          selExperts = res.selectedExperts;
+          calls = res.expertCalls;
+        }
+      } else {
+        mappedSpans = [];
+        coreConf = 1.0;
+        selExperts = forcedExpertId ? [forcedExpertId] : ['anchor_only'];
+        calls = 0;
+      }
+
+      const combinedSpans: AddressSpan[] = [...mappedSpans, ...anchorPlan.anchorSpans];
+      if (noiseSpan !== null) {
+        const [ns, ne] = noiseSpan;
+        combinedSpans.push({ slot: 'POI_NOISE', start: ns, end: ne, text: rawText.slice(ns, ne) });
+      }
+      combinedSpans.sort((a, b) => (a.start !== b.start ? a.start - b.start : a.end - b.end));
+      const mergedTags = spansToBioes(allTokens, combinedSpans);
+      return {
+        tokens: allTokens,
+        tags: mergedTags,
+        spans: bioesToSpans(rawText, allTokens, mergedTags),
+        confidence: coreConf,
+        selectedExperts: selExperts,
+        calls,
+      };
+    }
+
+    const coreTokens = tokenizeAddress(coreText);
+    const constraints = this.enableStep1Denoise
+      ? computeDecodeConstraints(coreTokens, boundaryAfter)
+      : undefined;
+
     let coreTags: string[];
     let coreConf: number;
     let selExperts: string[];
@@ -405,41 +1034,31 @@ export class AddressCotExecutor {
 
     if (forcedExpertId !== null) {
       const exp = this.engine.experts.get(forcedExpertId)!;
-      const res = exp.parse(coreText, true);
+      const res = exp.parse(coreText, true, constraints);
       coreTags = res.tags;
       coreConf = res.avgConfidence;
       selExperts = [forcedExpertId];
       calls = 1;
     } else {
-      const res = this.engine.predict(coreText, strategy, true);
+      const res = this.engine.predict(coreText, strategy, true, constraints);
       coreTags = res.tags;
       coreConf = res.avgConfidence;
       selExperts = res.selectedExperts;
       calls = res.expertCalls;
     }
 
-    const coreTokCount = tokenizeAddress(coreText).length;
-    let mergedTags: string[];
-    if (noiseSpan !== null && coreTokCount <= allTokens.length) {
-      mergedTags = [...coreTags];
-      const rem = allTokens.length - coreTokCount;
-      if (rem === 1) {
-        mergedTags.push('S-POI_NOISE');
-      } else if (rem >= 2) {
-        mergedTags.push('B-POI_NOISE');
-        for (let k = 0; k < rem - 2; k++) mergedTags.push('I-POI_NOISE');
-        mergedTags.push('E-POI_NOISE');
-      }
-    } else if (coreTags.length === allTokens.length) {
-      mergedTags = [...coreTags];
-    } else {
-      const fullRes = this.engine.predict(normText, strategy, true);
-      mergedTags = [...fullRes.tags];
-      coreConf = fullRes.avgConfidence;
-      selExperts = fullRes.selectedExperts;
-      calls = fullRes.expertCalls;
+    const coreSpansRaw: AddressSpan[] = bioesToSpans(coreText, coreTokens, coreTags).map((sp) => ({
+      slot: sp.slot,
+      start: sp.start,
+      end: sp.end,
+      text: rawText.slice(sp.start, sp.end),
+    }));
+    if (noiseSpan !== null) {
+      const [ns, ne] = noiseSpan;
+      coreSpansRaw.push({ slot: 'POI_NOISE', start: ns, end: ne, text: rawText.slice(ns, ne) });
     }
 
+    const mergedTags = spansToBioes(allTokens, coreSpansRaw);
     return {
       tokens: allTokens,
       tags: mergedTags,
@@ -455,10 +1074,21 @@ export class AddressCotExecutor {
     normText: string,
     tokens: readonly AddressToken[],
     spans: readonly AddressSpan[],
-    profile: ScriptProfile
+    profile: ScriptProfile,
+    boundaryAfter: readonly boolean[] | null = null
   ): [AddressSpan[], string[]] {
     let repaired: AddressSpan[] = [];
     const notes: string[] = [];
+
+    const hasHardSepBetween = (aEnd: number, bStart: number): boolean => {
+      if (!boundaryAfter) return false;
+      const lo = Math.max(0, aEnd - 1);
+      const hi = Math.min(boundaryAfter.length, Math.max(bStart, aEnd));
+      for (let k = lo; k < hi; k++) {
+        if (boundaryAfter[k]) return true;
+      }
+      return false;
+    };
 
     if (
       profile.dominant === 'zh_hans' ||
@@ -490,7 +1120,11 @@ export class AddressCotExecutor {
         if (idx + 1 < spans.length) {
           const spNext = spans[idx + 1];
           const gap = rawText.slice(sp.end, spNext.start);
-          if ((sp.end === spNext.start || /^\s*$/.test(gap)) && sp.slot !== 'COUNTRY') {
+          if (
+            (sp.end === spNext.start || /^\s*$/.test(gap)) &&
+            !hasHardSepBetween(sp.end, spNext.start) &&
+            sp.slot !== 'COUNTRY'
+          ) {
             const combined = rawText.slice(sp.start, spNext.end);
             let pairDone = false;
             for (let cut = 2; cut < combined.length - 1; cut++) {
@@ -546,7 +1180,7 @@ export class AddressCotExecutor {
         idx += 1;
       }
 
-      // Pass 1b: Structural CJK hierarchy & post-town zone/park repair
+      // Pass 1b: Structural CJK hierarchy & post-town/post-admin3 zone/park repair
       const hierRepaired: AddressSpan[] = [];
       let prevAdmin2Text: string | null = null;
       let seenAdmin3H = false;
@@ -554,6 +1188,17 @@ export class AddressCotExecutor {
       let hIdx = 0;
       while (hIdx < repaired.length) {
         const sp = repaired[hIdx];
+        if (
+          sp.slot === 'RECIPIENT' ||
+          sp.slot === 'MOBILE' ||
+          sp.slot === 'LANDLINE' ||
+          sp.slot === 'POSTCODE'
+        ) {
+          hierRepaired.push(sp);
+          hIdx += 1;
+          continue;
+        }
+
         const shiCount = sp.text.split('市').length - 1;
         if (
           sp.slot === 'ADMIN2' &&
@@ -613,12 +1258,20 @@ export class AddressCotExecutor {
           continue;
         }
 
+        const prevA2Clean =
+          prevAdmin2Text !== null &&
+          !Array.from(prevAdmin2Text).some((ch) => TRIM_SEP_CHARS.has(ch)) &&
+          (this.knownAdmin2.has(prevAdmin2Text) ||
+            endsWithAny(prevAdmin2Text, ['市', '州', '盟', '地区']));
+
         if (
           sp.slot === 'ADMIN2' &&
-          prevAdmin2Text !== null &&
+          prevA2Clean &&
           !seenAdmin3H &&
           !seenTownOrRoadH &&
           sp.text !== prevAdmin2Text &&
+          !CJK_MUNICIPALITIES.has(sp.text) &&
+          !this.knownAdmin2.has(sp.text) &&
           endsWithAny(sp.text, CJK_COUNTY_SUFFIXES)
         ) {
           hierRepaired.push({ slot: 'ADMIN3', start: sp.start, end: sp.end, text: sp.text });
@@ -630,7 +1283,9 @@ export class AddressCotExecutor {
 
         hierRepaired.push(sp);
         if (sp.slot === 'ADMIN2' && prevAdmin2Text === null) {
-          prevAdmin2Text = sp.text;
+          if (!Array.from(sp.text).some((ch) => TRIM_SEP_CHARS.has(ch))) {
+            prevAdmin2Text = sp.text;
+          }
         } else if (sp.slot === 'ADMIN3') {
           seenAdmin3H = true;
         } else if (sp.slot === 'TOWN' || sp.slot === 'ROAD') {
@@ -646,15 +1301,54 @@ export class AddressCotExecutor {
       while (zIdx < hierRepaired.length) {
         const sp = hierRepaired[zIdx];
         if (seenTownZ || seenAdmin3Z) {
+          if (
+            (sp.slot === 'TOWN' || sp.slot === 'ROAD' || sp.slot === 'ADMIN3') &&
+            endsWithAny(sp.text, CJK_ROAD_SUFFIXES)
+          ) {
+            let fusedDone = false;
+            for (const zSuf of CJK_ZONE_SUFFIXES) {
+              const pos = sp.text.indexOf(zSuf);
+              if (pos >= 1) {
+                const zEndRel = pos + zSuf.length;
+                const rem = sp.text.slice(zEndRel);
+                if (rem.length >= 2 && endsWithAny(rem, CJK_ROAD_SUFFIXES)) {
+                  zoneRepaired.push({
+                    slot: 'POI_NOISE',
+                    start: sp.start,
+                    end: sp.start + zEndRel,
+                    text: sp.text.slice(0, zEndRel),
+                  });
+                  zoneRepaired.push({
+                    slot: 'ROAD',
+                    start: sp.start + zEndRel,
+                    end: sp.end,
+                    text: rem,
+                  });
+                  notes.push(`园区+道路拆分: ${sp.text}->${sp.text.slice(0, zEndRel)}/${rem}`);
+                  fusedDone = true;
+                  break;
+                }
+              }
+            }
+            if (fusedDone) {
+              zIdx += 1;
+              continue;
+            }
+          }
+
           if (zIdx + 1 < hierRepaired.length) {
             const spNext = hierRepaired[zIdx + 1];
             const mergeableLeft =
               sp.slot === 'ROAD' ||
               sp.slot === 'POI_NOISE' ||
-              (seenTownZ && (sp.slot === 'TOWN' || sp.slot === 'ADMIN3' || sp.slot === 'RECIPIENT'));
+              ((seenTownZ || seenAdmin3Z) &&
+                (sp.slot === 'TOWN' || sp.slot === 'ADMIN3' || sp.slot === 'RECIPIENT'));
             const mergeableRight =
               CJK_ZONE_BARE_SET.has(spNext.text) ||
-              ((spNext.slot === 'POI_NOISE' || spNext.slot === 'ROAD') &&
+              ((spNext.slot === 'POI_NOISE' ||
+                spNext.slot === 'ROAD' ||
+                spNext.slot === 'TOWN' ||
+                spNext.slot === 'ADMIN3') &&
                 endsWithAny(sp.text + spNext.text, CJK_ZONE_SUFFIXES));
             if (
               sp.end === spNext.start &&
@@ -674,8 +1368,7 @@ export class AddressCotExecutor {
           if (
             (sp.slot === 'ADMIN3' || sp.slot === 'ROAD' || sp.slot === 'TOWN') &&
             sp.text.length >= 3 &&
-            endsWithAny(sp.text, CJK_ZONE_SUFFIXES) &&
-            (seenTownZ || (seenAdmin3Z && (sp.slot === 'ADMIN3' || sp.slot === 'ROAD')))
+            endsWithAny(sp.text, CJK_ZONE_SUFFIXES)
           ) {
             zoneRepaired.push({ slot: 'POI_NOISE', start: sp.start, end: sp.end, text: sp.text });
             notes.push(`园区槽位校正: ${sp.slot}->POI_NOISE(${sp.text})`);
@@ -858,46 +1551,40 @@ export class AddressCotExecutor {
       repaired = [...rebuiltCore, ...noiseSpans];
     }
 
-    // Pass 3: Multilingual Phone & Label/Recipient Boundary Guard
+    // Pass 3: Multilingual Phone & Label/Separator/Recipient Boundary Guard
     const scanText = normText.length === rawText.length ? normText : rawText;
-    const matchedPhones: Array<[AddressSlot, number, number]> = [];
-    const occupied: Array<[number, number]> = [];
-    const isFree = (st: number, ed: number): boolean =>
-      occupied.every(([os, oe]) => ed <= os || st >= oe);
-
-    const groups: Array<[AddressSlot, readonly RegExp[]]> = [
-      ['MOBILE', MOBILE_PATTERNS],
-      ['LANDLINE', LANDLINE_PATTERNS],
-    ];
-    for (const [slotKind, patGroup] of groups) {
-      for (const pat of patGroup) {
-        pat.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = pat.exec(scanText)) !== null) {
-          const st = m.index;
-          const ed = st + m[0].length;
-          if (isFree(st, ed)) {
-            matchedPhones.push([slotKind, st, ed]);
-            occupied.push([st, ed]);
-          }
-        }
-      }
-    }
+    const matchedPhones = findPhoneMatches(scanText);
 
     const cleanedSpans: AddressSpan[] = [];
     for (const sp of repaired) {
-      const mLbl = LABEL_PREFIX_RE.exec(sp.text);
-      if (mLbl && mLbl[0].length > 0 && mLbl[0].length < sp.text.length) {
-        const ns = sp.start + mLbl[0].length;
-        cleanedSpans.push({ slot: sp.slot, start: ns, end: sp.end, text: rawText.slice(ns, sp.end) });
-        notes.push(`剥离标签前缀: ${sp.text}->${rawText.slice(ns, sp.end)}`);
+      let curSt = sp.start;
+      let curEd = sp.end;
+      let curTxt = rawText.slice(curSt, curEd);
+      if (sp.slot !== 'POI_NOISE' && sp.slot !== 'LANDLINE') {
+        while (curSt < curEd && TRIM_SEP_CHARS.has(rawText[curSt])) curSt += 1;
+        while (curEd > curSt && TRIM_SEP_CHARS.has(rawText[curEd - 1])) curEd -= 1;
+        if (curSt >= curEd) {
+          notes.push(`清除纯分隔符槽位: ${sp.slot}(${sp.text})`);
+          continue;
+        }
+        if (curSt !== sp.start || curEd !== sp.end) {
+          notes.push(`裁剪槽位边界标点: ${sp.text}->${rawText.slice(curSt, curEd)}`);
+          curTxt = rawText.slice(curSt, curEd);
+        }
+      }
+
+      const mLbl = LABEL_PREFIX_RE.exec(curTxt);
+      if (mLbl && mLbl[0].length > 0 && mLbl[0].length < curTxt.length) {
+        const ns = curSt + mLbl[0].length;
+        cleanedSpans.push({ slot: sp.slot, start: ns, end: curEd, text: rawText.slice(ns, curEd) });
+        notes.push(`剥离标签前缀: ${curTxt}->${rawText.slice(ns, curEd)}`);
         continue;
       }
-      if (sp.slot === 'RECIPIENT' && endsWithAny(sp.text, RECIPIENT_GEO_SUFFIXES)) {
-        notes.push(`防地名误判姓名: ${sp.text}`);
+      if (sp.slot === 'RECIPIENT' && endsWithAny(curTxt, RECIPIENT_GEO_SUFFIXES)) {
+        notes.push(`防地名误判姓名: ${curTxt}`);
         continue;
       }
-      cleanedSpans.push(sp);
+      cleanedSpans.push({ slot: sp.slot, start: curSt, end: curEd, text: curTxt });
     }
     repaired = cleanedSpans;
 
@@ -969,6 +1656,8 @@ export class AddressCotExecutor {
     let coreText = rawText;
     let noiseSpan: [number, number] | null = null;
     let coreProfile: ScriptProfile;
+    let boundaryAfter: boolean[] | null = null;
+    let anchorPlan: AnchorPlan | null = null;
     let summary1: string;
 
     if (this.enableStep1Denoise) {
@@ -976,13 +1665,28 @@ export class AddressCotExecutor {
       const [repNorm, typoFixes] = repairTypos1to1(normText);
       normText = repNorm;
       [coreText, noiseSpan] = extractTrailingNoiseSpan(normText);
+      const [maskedCore, formKeyHints, fkBounds] = maskFormKeys1to1(coreText);
+      coreText = maskedCore;
       coreProfile = detectScriptProfile(coreText);
+      [coreText, boundaryAfter] = normalizeSeparators1to1(coreText, {
+        baseBoundaryAfter: fkBounds,
+        isEnglish: coreProfile.dominant === 'en',
+      });
       let caseFixed = false;
       if (coreProfile.dominant === 'en') {
         [coreText, caseFixed] = normalizeEnCase1to1(coreText);
       }
-      summary1 = `script=${coreProfile.dominant}, noise=${noiseSpan ? 'yes' : 'no'}, typos=${typoFixes.length}, case_norm=${caseFixed}`;
+      anchorPlan = this.buildAnchorFirstPlan(
+        rawText,
+        coreText,
+        boundaryAfter,
+        formKeyHints,
+        coreProfile
+      );
+      summary1 = `script=${coreProfile.dominant}, noise=${noiseSpan ? 'yes' : 'no'}, typos=${typoFixes.length}, form_keys=${formKeyHints.length}, anchors=${anchorPlan.anchorSpans.length}, reordered=${anchorPlan.reordered}, case_norm=${caseFixed}`;
       if (typoFixes.length > 0) step1Warnings.push(`错别字规范化: ${typoFixes.join(', ')}`);
+      if (formKeyHints.length > 0) step1Warnings.push(`表单键掩码: ${formKeyHints.length} 处`);
+      if (anchorPlan.reordered) step1Warnings.push('乱序字段规范化重排');
       if (noiseSpan !== null) step1Warnings.push(`剥离尾部噪声[${noiseSpan[0]}:${noiseSpan[1]}]`);
     } else {
       coreProfile = detectScriptProfile(rawText);
@@ -992,7 +1696,7 @@ export class AddressCotExecutor {
     steps.push({
       stepId: 'step_1_normalize_denoise',
       stepName: '规范化与去噪',
-      executorId: 'normalizer_v1',
+      executorId: 'normalizer_v2',
       passed: true,
       confidence: 1.0,
       backtracked: false,
@@ -1003,7 +1707,16 @@ export class AddressCotExecutor {
 
     // Step 2
     const t2 = performance.now();
-    const draft = this.runDraftOnCore(rawText, normText, coreText, noiseSpan, useStrategy);
+    const draft = this.runDraftOnCore(
+      rawText,
+      normText,
+      coreText,
+      noiseSpan,
+      useStrategy,
+      null,
+      boundaryAfter,
+      anchorPlan
+    );
     totalCalls += draft.calls;
     const draftHver = this.gazetteer.verifyAdminHierarchy(draft.spans);
     const hasCoreSlot = draft.spans.some(
@@ -1078,7 +1791,16 @@ export class AddressCotExecutor {
       } | null = null;
 
       for (const [label, forcedId, altStrat] of altCands) {
-        const cand = this.runDraftOnCore(rawText, normText, coreText, noiseSpan, altStrat, forcedId);
+        const cand = this.runDraftOnCore(
+          rawText,
+          normText,
+          coreText,
+          noiseSpan,
+          altStrat,
+          forcedId,
+          boundaryAfter,
+          anchorPlan
+        );
         totalCalls += cand.calls;
         const cHver = this.gazetteer.verifyAdminHierarchy(cand.spans);
         const cNonNoise = cand.spans.filter((s) => s.slot !== 'POI_NOISE');
@@ -1121,7 +1843,8 @@ export class AddressCotExecutor {
         normText,
         draft.tokens,
         curSpans,
-        coreProfile
+        coreProfile,
+        boundaryAfter
       );
       if (repairNotes.length > 0) {
         curTags = spansToBioes(draft.tokens, curSpans);
